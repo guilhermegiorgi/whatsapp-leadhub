@@ -3,6 +3,8 @@
  * Evolution/Baileys may send LID as remoteJid with the real JID in *Alt / *Pn fields.
  */
 
+import { ensureUserJid, expandJidLookupVariants } from "./phone-format";
+
 export function isLidJid(jid?: string | null): boolean {
   return typeof jid === "string" && jid.endsWith("@lid");
 }
@@ -288,4 +290,119 @@ export function lidLookupKeys(jid: string): string[] {
     keys.push(numeric, toLidJid(numeric));
   }
   return keys;
+}
+
+export type MessageQueryJidOptions = {
+  remoteJidAlt?: string | null;
+  lidToPhone?: Record<string, string> | null;
+  lastMessageKey?: WhatsAppKeyLike | null;
+};
+
+/** All JIDs to query Evolution/DB for history (LID + phone + alts). */
+export function collectMessageQueryJids(
+  remoteJid: string,
+  opts?: MessageQueryJidOptions,
+): string[] {
+  const out = new Set<string>();
+  const add = (j?: string | null) => {
+    if (typeof j === "string" && j.length > 0 && !j.includes("@broadcast")) out.add(j);
+  };
+
+  add(remoteJid);
+  add(opts?.remoteJidAlt);
+
+  const key = opts?.lastMessageKey;
+  if (key) {
+    add(key.remoteJid);
+    add(key.remoteJidAlt);
+    add(key.senderPn);
+    add(resolveMessageKeyJid(key));
+    add(resolveParticipantJid(key));
+  }
+
+  const { jid: resolved } = resolveChatJid(
+    {
+      remoteJid,
+      remoteJidAlt: opts?.remoteJidAlt,
+      lastMessage: key ? { key } : null,
+    },
+    opts?.lidToPhone,
+  );
+  add(resolved);
+
+  const map = opts?.lidToPhone;
+  if (map) {
+    for (const lookupKey of lidLookupKeys(remoteJid)) {
+      if (map[lookupKey]) add(map[lookupKey]);
+    }
+    if (resolved && isPhoneJid(resolved)) {
+      for (const [lidKey, phoneJid] of Object.entries(map)) {
+        if (phoneJid === resolved) {
+          add(lidKey);
+          if (!lidKey.includes("@")) add(toLidJid(lidKey));
+        }
+      }
+    }
+    if (isLidJid(remoteJid)) {
+      for (const lookupKey of lidLookupKeys(remoteJid)) {
+        const phone = map[lookupKey];
+        if (phone) add(phone);
+      }
+    }
+  }
+
+  for (const extra of expandJidLookupVariants(remoteJid)) add(extra);
+  if (opts?.remoteJidAlt) {
+    for (const extra of expandJidLookupVariants(opts.remoteJidAlt)) add(extra);
+  }
+
+  return [...out];
+}
+
+/** JIDs to persist webhook messages under (phone + LID + BR variants). */
+export function collectWebhookStorageJids(key: WhatsAppKeyLike): string[] {
+  const set = new Set<string>();
+  const add = (j?: string | null) => {
+    if (!j || j.includes("@broadcast")) return;
+    for (const v of expandJidLookupVariants(ensureUserJid(j))) set.add(v);
+  };
+  add(resolveMessageKeyJid(key));
+  add(key.remoteJid);
+  add(key.remoteJidAlt);
+  add(key.senderPn);
+  add(key.participant);
+  add(key.participantAlt);
+  add(key.participantPn);
+  return [...set];
+}
+
+export function pickCanonicalContactJid(jids: string[]): string | null {
+  const phone = jids.find((j) => j.endsWith("@s.whatsapp.net") && !isLidJid(j));
+  if (phone) return phone;
+  return jids.find((j) => !j.includes("@broadcast")) ?? null;
+}
+
+/** Evolution messages.upsert payloads vary by version. */
+export function normalizeWebhookMessageUpserts(data: unknown): Array<{
+  key?: WhatsAppKeyLike | null;
+  message?: Record<string, unknown>;
+  pushName?: string;
+  messageTimestamp?: number;
+  groupMetadata?: { subject?: string };
+  base64?: unknown;
+}> {
+  if (!data || typeof data !== "object") return [];
+  const d = data as Record<string, unknown>;
+  if (Array.isArray(data)) {
+    return (data as unknown[]).filter((m) => m && typeof m === "object") as ReturnType<
+      typeof normalizeWebhookMessageUpserts
+    >;
+  }
+  if (d.key) return [d as ReturnType<typeof normalizeWebhookMessageUpserts>[number]];
+  if (Array.isArray(d.messages)) {
+    return d.messages.filter((m) => m && typeof m === "object") as ReturnType<
+      typeof normalizeWebhookMessageUpserts
+    >;
+  }
+  return [];
 }

@@ -1,4 +1,5 @@
 import { DEFAULT_CONVERSATION_CATEGORIES } from "@/lib/defaults/conversation-categories";
+import { expandJidLookupVariants } from "@/lib/phone-format";
 
 export interface D1Instance {
   id: string;
@@ -7,6 +8,7 @@ export interface D1Instance {
   api_key: string;
   webhook_token?: string;
   is_active: number;
+  display_order?: number;
   created_at: string;
 }
 
@@ -29,6 +31,9 @@ export interface D1LeadLite {
   name?: string;
   status?: "novo" | "negociacao" | "qualificado" | "perdido";
   category?: string;
+  tags?: string[];
+  score?: number;
+  ai_enabled?: number;
   updated_at: string;
 }
 
@@ -198,11 +203,40 @@ export class DatabaseService {
     return jid;
   }
 
+  /** JIDs to load message history (phone + LID + alts). */
+  async getMessageQueryJids(
+    instanceId: string,
+    remoteJid: string,
+    remoteJidAlt?: string | null,
+    lastMessageKey?: {
+      remoteJid?: string | null;
+      remoteJidAlt?: string | null;
+      senderPn?: string | null;
+      participant?: string | null;
+      participantAlt?: string | null;
+    } | null,
+  ): Promise<string[]> {
+    const { collectMessageQueryJids } = await import("../whatsapp-jid");
+    const map = await this.getLidPhoneMapByInstance(instanceId);
+    const base = collectMessageQueryJids(remoteJid, {
+      remoteJidAlt,
+      lidToPhone: map,
+      lastMessageKey: lastMessageKey ?? undefined,
+    });
+    const expanded = new Set<string>(base);
+    for (const j of base) {
+      if (!j.includes("@lid")) {
+        for (const v of this.buildJidVariations(j)) expanded.add(v);
+      }
+    }
+    return [...expanded];
+  }
+
   /** Conversas 1:1 e grupos persistidos — fallback quando Evolution findChats omite chats */
   async getInboxChatsFromDb(instanceId: string) {
     const { results } = await this.db
       .prepare(
-        `SELECT c.jid, c.name, c.type, c.status, c.updated_at,
+        `SELECT c.jid, c.name, c.type, c.status, c.score, c.ai_enabled, c.metadata, c.updated_at,
           (SELECT content FROM messages m WHERE m.contact_id = c.jid ORDER BY m.timestamp DESC LIMIT 1) AS last_content,
           (SELECT timestamp FROM messages m WHERE m.contact_id = c.jid ORDER BY m.timestamp DESC LIMIT 1) AS last_timestamp,
           (SELECT from_me FROM messages m WHERE m.contact_id = c.jid ORDER BY m.timestamp DESC LIMIT 1) AS last_from_me
@@ -218,6 +252,9 @@ export class DatabaseService {
         name?: string;
         type?: string;
         status?: string;
+        score?: number;
+        ai_enabled?: number;
+        metadata?: string;
         updated_at?: string;
         last_content?: string;
         last_timestamp?: string;
@@ -265,33 +302,32 @@ export class DatabaseService {
   }
 
   private buildJidVariations(jid: string): string[] {
-    const clean = jid.split("@")[0].replace(/\D/g, "");
-    const variations = [jid, clean];
-
-    if (clean.startsWith("55") && clean.length > 11) {
-      variations.push(clean.substring(2));
-      variations.push(clean.substring(2) + "@s.whatsapp.net");
-    } else {
-      variations.push("55" + clean);
-      variations.push("55" + clean + "@s.whatsapp.net");
-      variations.push(clean + "@s.whatsapp.net");
-    }
-
-    return Array.from(new Set(variations.filter(Boolean)));
+    return expandJidLookupVariants(jid);
   }
 
   // Instances
   async getInstances(): Promise<D1Instance[]> {
-    const { results } = await this.db.prepare("SELECT * FROM instances").all<D1Instance>();
-    return results;
+    try {
+      const { results } = await this.db
+        .prepare("SELECT * FROM instances ORDER BY display_order ASC, name ASC")
+        .all<D1Instance>();
+      return results;
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (!msg.includes("display_order")) throw error;
+      const { results } = await this.db
+        .prepare("SELECT * FROM instances ORDER BY name ASC")
+        .all<D1Instance>();
+      return results.map((row, index) => ({ ...row, display_order: index }));
+    }
   }
 
   async upsertInstance(instance: Partial<D1Instance>) {
     return this.db
       .prepare(
         `
-      INSERT INTO instances (id, name, alias, api_key, webhook_token, is_active)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO instances (id, name, alias, api_key, webhook_token, is_active, display_order)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         alias = excluded.alias,
@@ -307,8 +343,28 @@ export class DatabaseService {
         instance.api_key,
         instance.webhook_token,
         instance.is_active ?? 1,
+        instance.display_order ?? 0,
       )
       .run();
+  }
+
+  async updateInstanceOrder(order: string[]) {
+    try {
+      for (let i = 0; i < order.length; i++) {
+        const name = order[i];
+        await this.db
+          .prepare(`UPDATE instances SET display_order = ? WHERE id = ? OR name = ?`)
+          .bind(i, name, name)
+          .run();
+      }
+      return { ok: true as const };
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes("display_order")) {
+        return { ok: false as const, error: "migration_required" };
+      }
+      throw error;
+    }
   }
 
   async updateInstanceAlias(id: string, alias: string) {
@@ -361,7 +417,8 @@ export class DatabaseService {
   }
 
   async getContactsLite(instanceId?: string): Promise<D1LeadLite[]> {
-    let query = "SELECT jid, name, status, type, metadata, updated_at FROM contacts";
+    let query =
+      "SELECT jid, name, status, type, score, ai_enabled, metadata, updated_at FROM contacts";
     const params: any[] = [];
 
     if (instanceId) {
@@ -381,13 +438,24 @@ export class DatabaseService {
         }
       >();
 
-    return results.map((r: any) => ({
-      jid: r.jid,
-      name: r.name,
-      status: r.status,
-      category: this.parseContactCategory(r.type, r.metadata),
-      updated_at: r.updated_at,
-    }));
+    return results.map((r: any) => {
+      let tags: string[] = [];
+      try {
+        if (r.metadata) tags = this.normalizeTags(JSON.parse(r.metadata)?.tags);
+      } catch {
+        tags = [];
+      }
+      return {
+        jid: r.jid,
+        name: r.name,
+        status: r.status,
+        category: this.parseContactCategory(r.type, r.metadata),
+        tags,
+        score: typeof r.score === "number" ? r.score : Number(r.score) || 0,
+        ai_enabled: r.ai_enabled === 1 ? 1 : 0,
+        updated_at: r.updated_at,
+      };
+    });
   }
 
   async getLeadsForAi(instanceId: string): Promise<D1LeadAiRow[]> {
@@ -590,22 +658,13 @@ export class DatabaseService {
   }
 
   async getMessagesSmart(contactId: string, limit = 50): Promise<D1Message[]> {
-    let clean = contactId.split("@")[0].replace(/\D/g, "");
-    let variations = [contactId, clean];
-
-    if (clean.startsWith("55") && clean.length > 11) {
-      variations.push(clean.substring(2));
-      variations.push(clean.substring(2) + "@s.whatsapp.net");
-    } else {
-      variations.push("55" + clean);
-      variations.push("55" + clean + "@s.whatsapp.net");
-    }
-
+    const variations = this.buildJidVariations(contactId);
     const placeholders = variations.map(() => "?").join(",");
     const { results } = await this.db
       .prepare(
         `
-      SELECT id, contact_id, from_me, content, type, raw_message, timestamp FROM messages
+      SELECT id, contact_id, from_me, content, type, raw_message, timestamp, participant_jid, sender_name
+      FROM messages
       WHERE contact_id IN (${placeholders})
       ORDER BY timestamp DESC LIMIT ?
     `,
@@ -614,6 +673,43 @@ export class DatabaseService {
       .all<D1Message>();
 
     return results.reverse();
+  }
+
+  async getMessagesForChat(
+    instanceId: string,
+    remoteJid: string,
+    limit = 50,
+    remoteJidAlt?: string | null,
+    lastMessageKey?: Parameters<DatabaseService["getMessageQueryJids"]>[3],
+  ): Promise<D1Message[]> {
+    const jids = await this.getMessageQueryJids(
+      instanceId,
+      remoteJid,
+      remoteJidAlt,
+      lastMessageKey,
+    );
+    const placeholders = jids.map(() => "?").join(",");
+    if (!placeholders) return [];
+    const { results } = await this.db
+      .prepare(
+        `
+      SELECT id, contact_id, from_me, content, type, raw_message, timestamp, participant_jid, sender_name
+      FROM messages
+      WHERE contact_id IN (${placeholders})
+      ORDER BY timestamp DESC LIMIT ?
+    `,
+      )
+      .bind(...jids, limit)
+      .all<D1Message>();
+
+    const seen = new Set<string>();
+    const merged: D1Message[] = [];
+    for (const row of results.reverse()) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      merged.push(row);
+    }
+    return merged;
   }
 
   async getMessagesByContact(contactId: string, limit = 50) {
@@ -1079,7 +1175,7 @@ export class DatabaseService {
     await this.ensureAppSettingsTable();
     const defaults: ConversationCategorySettings = {
       categories: [...DEFAULT_CONVERSATION_CATEGORIES],
-      visibleCategories: ["lead", "group"],
+      visibleCategories: [...DEFAULT_CONVERSATION_CATEGORIES],
     };
 
     const row = await this.db

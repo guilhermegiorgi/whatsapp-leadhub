@@ -18,6 +18,7 @@ import {
   Check,
   Send,
 } from "lucide-react";
+import { ConversationCategoriesSettings } from "@/components/settings/ConversationCategoriesSettings";
 import { HeadingHero, HeadingSub, TextSmall, TextMono } from "@/components/Typography";
 import { Button } from "@/components/ui/button";
 import { InstancesPanel } from "@/components/evolution/InstancesPanel";
@@ -28,8 +29,6 @@ import {
   getInstanceLeadsAi,
   setInstanceAiDefault,
   setLeadsAiBatch,
-  getConversationCategorySettings,
-  saveConversationCategorySettings,
   getDispatchSettings,
   saveDispatchSettings,
 } from "@/lib/server-functions";
@@ -52,11 +51,6 @@ type LeadAiRow = {
   status?: string;
   ai_enabled: number;
   updated_at: string;
-};
-
-type ConversationCategorySettings = {
-  categories: string[];
-  visibleCategories: string[];
 };
 
 const CATEGORY_OPTIONS = [
@@ -90,18 +84,6 @@ function promptScopeLabel(p: PromptRecord): string {
   return "Global";
 }
 
-function formatConversationCategoryLabel(raw: string): string {
-  const v = String(raw || "")
-    .trim()
-    .toLowerCase();
-  if (v === "group") return "GRUPO";
-  if (v === "lead") return "LEAD";
-  if (v === "personal") return "PESSOAL";
-  if (v === "business") return "EMPRESA";
-  if (!v) return "SEM CATEGORIA";
-  return v.toUpperCase();
-}
-
 export const Route = createFileRoute("/settings")({
   head: () => ({
     meta: [
@@ -117,9 +99,21 @@ export const Route = createFileRoute("/settings")({
 
 function SettingsPage() {
   const [activeTab, setActiveTab] = useState<
-    "ai" | "instances" | "dispatch" | "security" | "appearance"
+    "ai" | "instances" | "conversas" | "dispatch" | "security" | "appearance"
   >("ai");
   const listInstancesFn = useServerFn(listInstances);
+
+  useEffect(() => {
+    try {
+      const pending = sessionStorage.getItem("settings:activeTab");
+      if (pending === "conversas") {
+        setActiveTab("conversas");
+        sessionStorage.removeItem("settings:activeTab");
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const instancesQ = useQuery({
     queryKey: ["settings", "instances"],
@@ -145,6 +139,12 @@ function SettingsPage() {
       label: "Instâncias",
       desc: "Conexões ativas da Evolution",
       icon: Wifi,
+    },
+    {
+      id: "conversas",
+      label: "Conversas",
+      desc: "Categorias do Inbox e filtros",
+      icon: Layers,
     },
     {
       id: "dispatch",
@@ -265,6 +265,7 @@ function SettingsPage() {
 
           {activeTab === "ai" && <AISettings />}
           {activeTab === "instances" && <InstanceSettings />}
+          {activeTab === "conversas" && <ConversationCategoriesSettings />}
           {activeTab === "dispatch" && <DispatchSettings />}
           {activeTab === "security" && <SecuritySettings />}
           {activeTab === "appearance" && <AppearanceSettings />}
@@ -281,8 +282,6 @@ function AISettings() {
   const getInstanceLeadsAiFn = useServerFn(getInstanceLeadsAi);
   const setInstanceAiDefaultFn = useServerFn(setInstanceAiDefault);
   const setLeadsAiBatchFn = useServerFn(setLeadsAiBatch);
-  const getConversationCategorySettingsFn = useServerFn(getConversationCategorySettings);
-  const saveConversationCategorySettingsFn = useServerFn(saveConversationCategorySettings);
   const listInstancesFn = useServerFn(listInstances);
 
   const promptsQ = useQuery({
@@ -293,12 +292,6 @@ function AISettings() {
   const instancesQ = useQuery({
     queryKey: ["instances", "for-prompts"],
     queryFn: () => listInstancesFn(),
-    staleTime: 30000,
-  });
-
-  const categorySettingsQ = useQuery({
-    queryKey: ["settings", "conversation-categories"],
-    queryFn: () => getConversationCategorySettingsFn(),
     staleTime: 30000,
   });
 
@@ -314,10 +307,6 @@ function AISettings() {
   const [batchInstanceId, setBatchInstanceId] = useState("");
   const [leadSearch, setLeadSearch] = useState("");
   const [selectedLeadJids, setSelectedLeadJids] = useState<Record<string, boolean>>({});
-  const [conversationCategories, setConversationCategories] = useState<string[]>([]);
-  const [visibleConversationCategories, setVisibleConversationCategories] = useState<string[]>([]);
-  const [newConversationCategory, setNewConversationCategory] = useState("");
-
   useEffect(() => {
     if (prompts.length > 0 && !selectedPrompt) {
       const first = prompts[0];
@@ -338,13 +327,6 @@ function AISettings() {
     if (batchInstanceId || instanceNames.length === 0) return;
     setBatchInstanceId(instanceNames[0]);
   }, [batchInstanceId, instanceNames]);
-
-  useEffect(() => {
-    const data = categorySettingsQ.data as ConversationCategorySettings | undefined;
-    if (!data) return;
-    setConversationCategories(data.categories || []);
-    setVisibleConversationCategories(data.visibleCategories || []);
-  }, [categorySettingsQ.data]);
 
   const saveMut = useMutation({
     mutationFn: async () => {
@@ -442,52 +424,6 @@ function AISettings() {
     },
     onError: (e) => toast.error((e as Error).message),
   });
-
-  const saveConversationCategoriesMut = useMutation({
-    mutationFn: async () =>
-      saveConversationCategorySettingsFn({
-        data: {
-          categories: conversationCategories,
-          visibleCategories: visibleConversationCategories,
-        },
-      }),
-    onSuccess: (res: any) => {
-      if (!res?.ok) {
-        toast.error(res?.error || "Falha ao salvar categorias");
-        return;
-      }
-      toast.success("Categorias de conversa salvas");
-      qc.invalidateQueries({ queryKey: ["settings", "conversation-categories"] });
-      qc.invalidateQueries({ queryKey: ["inbox", "conversation-categories"] });
-    },
-    onError: (e) => toast.error((e as Error).message),
-  });
-
-  const addConversationCategory = () => {
-    const normalized = newConversationCategory.trim().toLowerCase();
-    if (!normalized) return;
-    if (conversationCategories.includes(normalized)) {
-      setNewConversationCategory("");
-      return;
-    }
-    setConversationCategories((prev) => [...prev, normalized]);
-    setVisibleConversationCategories((prev) =>
-      prev.includes(normalized) ? prev : [...prev, normalized],
-    );
-    setNewConversationCategory("");
-  };
-
-  const toggleVisibleCategory = (cat: string, checked: boolean) => {
-    setVisibleConversationCategories((prev) => {
-      if (checked) return prev.includes(cat) ? prev : [...prev, cat];
-      return prev.filter((c) => c !== cat);
-    });
-  };
-
-  const removeConversationCategory = (cat: string) => {
-    setConversationCategories((prev) => prev.filter((c) => c !== cat));
-    setVisibleConversationCategories((prev) => prev.filter((c) => c !== cat));
-  };
 
   useEffect(() => {
     setSelectedLeadJids({});
@@ -813,86 +749,6 @@ function AISettings() {
               </Button>
             </div>
           </div>
-        </div>
-      </div>
-
-      <div className="rounded-2xl border border-frost-border bg-white/[0.02] p-5 space-y-4">
-        <div>
-          <HeadingSub className="text-[18px] mb-1">Categorias de Conversa</HeadingSub>
-          <TextSmall className="text-muted-foreground">
-            Controle as categorias exibidas no Inbox e personalize classificações como amigo,
-            família e marketing.
-          </TextSmall>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <input
-            value={newConversationCategory}
-            onChange={(e) => setNewConversationCategory(e.target.value)}
-            placeholder="ex.: amigo, familia, marketing"
-            className="bg-muted border border-frost-border rounded-lg px-3 py-2 text-sm font-mono outline-none text-foreground flex-1"
-          />
-          <Button variant="outline" size="sm" onClick={addConversationCategory}>
-            <Plus className="size-3 mr-1" />
-            Adicionar
-          </Button>
-        </div>
-
-        <div className="rounded-xl border border-frost-border/40 divide-y divide-frost-border/30">
-          {conversationCategories.map((cat) => {
-            const visible = visibleConversationCategories.includes(cat);
-            const isBase = ["lead", "group", "personal", "business"].includes(cat);
-            return (
-              <div key={cat} className="p-3 flex items-center justify-between gap-3">
-                <label className="flex items-center gap-2 text-[12px]">
-                  <input
-                    type="checkbox"
-                    checked={visible}
-                    onChange={(e) => toggleVisibleCategory(cat, e.target.checked)}
-                  />
-                  <span className="font-semibold">{formatConversationCategoryLabel(cat)}</span>
-                  <TextMono className="text-[10px] opacity-60">{cat}</TextMono>
-                </label>
-                {!isBase ? (
-                  <button
-                    type="button"
-                    onClick={() => removeConversationCategory(cat)}
-                    className="text-[10px] px-2 py-1 rounded border border-red-500/30 text-red-400 hover:bg-red-500/10"
-                  >
-                    Remover
-                  </button>
-                ) : (
-                  <TextSmall className="text-[10px] text-muted-foreground">base</TextSmall>
-                )}
-              </div>
-            );
-          })}
-
-          {conversationCategories.length === 0 && (
-            <div className="p-4 text-center text-muted-foreground text-sm">
-              Nenhuma categoria cadastrada.
-            </div>
-          )}
-        </div>
-
-        <div className="flex justify-end">
-          <Button
-            variant="default"
-            size="sm"
-            onClick={() => saveConversationCategoriesMut.mutate()}
-            disabled={
-              saveConversationCategoriesMut.isPending ||
-              conversationCategories.length === 0 ||
-              visibleConversationCategories.length === 0
-            }
-          >
-            {saveConversationCategoriesMut.isPending ? (
-              <Loader2 className="size-3 mr-2 animate-spin" />
-            ) : (
-              <Save className="size-3 mr-2" />
-            )}
-            Salvar categorias
-          </Button>
         </div>
       </div>
     </section>

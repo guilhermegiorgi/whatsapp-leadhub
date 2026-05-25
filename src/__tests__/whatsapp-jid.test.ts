@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
   collectLidMappingsFromWebhook,
+  collectMessageQueryJids,
+  collectWebhookStorageJids,
   isLidJid,
+  normalizeWebhookMessageUpserts,
+  pickCanonicalContactJid,
   resolveChatJid,
   resolveMentionsInText,
   resolveMessageKeyJid,
@@ -61,6 +65,23 @@ describe("whatsapp-jid", () => {
     expect(unresolvedLid).toBe(false);
   });
 
+  test("collectMessageQueryJids includes phone and LID for mapped contact", () => {
+    const jids = collectMessageQueryJids("5511999887766@s.whatsapp.net", {
+      remoteJidAlt: "113988515950798@lid",
+      lidToPhone: { "113988515950798@lid": "5511999887766@s.whatsapp.net" },
+    });
+    expect(jids).toContain("5511999887766@s.whatsapp.net");
+    expect(jids).toContain("113988515950798@lid");
+  });
+
+  test("collectMessageQueryJids keeps LID when no phone map", () => {
+    const jids = collectMessageQueryJids("113988515950798@lid", {
+      remoteJidAlt: "5511999887766@s.whatsapp.net",
+    });
+    expect(jids).toContain("113988515950798@lid");
+    expect(jids).toContain("5511999887766@s.whatsapp.net");
+  });
+
   test("resolveChatJid uses lidToPhone map when Evolution omits alt", () => {
     const { jid } = resolveChatJid(
       { remoteJid: "113988515950798@lid", pushName: "Guilherme" } as any,
@@ -110,5 +131,31 @@ describe("whatsapp-jid", () => {
     expect(jid).toBeNull();
     expect(unresolvedLid).toBe(true);
     expect(isLidJid("123@lid")).toBe(true);
+  });
+
+  test("normalizeWebhookMessageUpserts expands arrays", () => {
+    const items = normalizeWebhookMessageUpserts([
+      { key: { id: "a", remoteJid: "5511@s.whatsapp.net" } },
+      { key: { id: "b", remoteJid: "5522@s.whatsapp.net" } },
+    ]);
+    expect(items).toHaveLength(2);
+  });
+
+  test("pickCanonicalContactJid prefers phone over LID", () => {
+    expect(
+      pickCanonicalContactJid([
+        "123@lid",
+        "5565998024419@s.whatsapp.net",
+        "556598024419@s.whatsapp.net",
+      ]),
+    ).toBe("5565998024419@s.whatsapp.net");
+  });
+
+  test("collectWebhookStorageJids includes BR variants from senderPn", () => {
+    const jids = collectWebhookStorageJids({
+      remoteJid: "123@lid",
+      senderPn: "556598024419@s.whatsapp.net",
+    });
+    expect(jids.some((j) => j.includes("98024419"))).toBe(true);
   });
 });

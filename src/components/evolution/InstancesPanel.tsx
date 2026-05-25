@@ -24,6 +24,8 @@ import {
   deleteInstance,
   logoutInstance,
 } from "@/lib/evolution.functions";
+import { pickInstanceName, pickInstanceState, type EvoInstance } from "@/lib/evolution-instance";
+import { formatPhoneFromJid } from "@/lib/phone-format";
 import { getInstances, updateInstanceAlias } from "@/lib/server-functions";
 
 const ACTIVE_KEY = "evolution.activeInstance";
@@ -38,32 +40,17 @@ export function setActiveInstance(name: string | null) {
   else localStorage.removeItem(ACTIVE_KEY);
 }
 
-type EvoInstance = {
-  instance?: { instanceName?: string; state?: string; status?: string };
-  instanceName?: string;
-  name?: string;
-  state?: string;
-  status?: string;
-  connectionStatus?: string;
-  ownerJid?: string;
-  profileName?: string;
+type EvoInstanceRow = EvoInstance & {
   profilePictureUrl?: string;
   profilePicUrl?: string;
   number?: string;
 };
 
-function pickName(i: EvoInstance): string {
-  return i.instance?.instanceName ?? i.instanceName ?? i.name ?? "—";
+function pickName(i: EvoInstanceRow): string {
+  return pickInstanceName(i) || "—";
 }
-function pickState(i: EvoInstance): string {
-  return (
-    i.instance?.state ??
-    i.state ??
-    i.connectionStatus ??
-    i.instance?.status ??
-    i.status ??
-    "unknown"
-  );
+function pickState(i: EvoInstanceRow): string {
+  return pickInstanceState(i) || "unknown";
 }
 function pickPicture(i: EvoInstance): string | undefined {
   return i.profilePictureUrl ?? i.profilePicUrl;
@@ -84,8 +71,8 @@ export function InstancesPanel() {
     refetchInterval: 20000,
   });
 
-  const instances = useMemo<EvoInstance[]>(() => {
-    const arr = (data?.instances ?? []) as EvoInstance[];
+  const instances = useMemo<EvoInstanceRow[]>(() => {
+    const arr = (data?.instances ?? []) as EvoInstanceRow[];
     return arr.filter(Boolean);
   }, [data]);
 
@@ -255,8 +242,8 @@ export function InstancesPanel() {
                 setSavingAliases((prev) => ({ ...prev, [name]: true }));
                 updateAliasFn({ data: { id: name, alias } })
                   .then(() => {
-                    queryClient.invalidateQueries({ queryKey: ["instances"] });
-                    queryClient.invalidateQueries({ queryKey: ["sidebar"] });
+                    queryClient.invalidateQueries({ queryKey: ["instances", "aliases"] });
+                    queryClient.invalidateQueries({ queryKey: ["sidebar", "instances"] });
                     setSavingAliases((prev) => ({ ...prev, [name]: false }));
                     toast.success(`Tag "${alias || name}" salva`);
                   })
@@ -408,7 +395,7 @@ function InstanceLiveCard({
             <div className="text-[18px] font-semibold tracking-tight">{name}</div>
             {(profileName || ownerJid) && (
               <TextMono className="text-[11px] text-muted-foreground">
-                {profileName ?? ownerJid}
+                {profileName ?? (ownerJid ? formatPhoneFromJid(ownerJid) : "")}
               </TextMono>
             )}
           </div>

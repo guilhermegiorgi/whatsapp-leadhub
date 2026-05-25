@@ -4,7 +4,12 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { evolutionFetch, normalizePhone } from "./evolution.server";
-import { isLidJid, resolveChatJid, resolveParticipantJid } from "./whatsapp-jid";
+import {
+  collectMessageQueryJids,
+  isLidJid,
+  resolveChatJid,
+  resolveParticipantJid,
+} from "./whatsapp-jid";
 
 /* ----------------------------- shared schemas ----------------------------- */
 
@@ -516,7 +521,7 @@ export const sendCarousel = createServerFn({ method: "POST" })
             z.object({
               body: z.string().min(1).max(200),
               footer: z.string().max(120).optional(),
-              imageUrl: z.string().url(),
+              imageUrl: z.string().min(1).max(500_000),
               buttons: z.array(ButtonSchema).min(1).max(3),
             }),
           )
@@ -609,12 +614,149 @@ export const findContacts = createServerFn({ method: "GET" })
     }),
   );
 
+function parseFindContactsRows(res: unknown): any[] {
+  if (!res) return [];
+  if (Array.isArray(res)) return res;
+  const r = res as Record<string, unknown>;
+  if (Array.isArray(r.contacts)) return r.contacts as any[];
+  if (Array.isArray((r.data as { contacts?: unknown })?.contacts)) {
+    return (r.data as { contacts: any[] }).contacts;
+  }
+  return [];
+}
+
+/** Resolve display name + canonical JID from Evolution (tries BR phone variants). */
+export const findContactProfile = createServerFn({ method: "GET" })
+  .inputValidator((input) =>
+    z.object({ instanceName: InstanceName, remoteJid: z.string().min(1) }).parse(input),
+  )
+  .handler(async ({ data }) => {
+    const { expandJidLookupVariants } = await import("./phone-format");
+    const variants = expandJidLookupVariants(data.remoteJid);
+
+    for (const jid of variants) {
+      const res = await evolutionFetch({
+        method: "POST",
+        path: `/chat/findContacts/${encodeURIComponent(data.instanceName)}`,
+        body: { "where[id]": jid },
+        ignore404: true,
+      });
+      const rows = parseFindContactsRows(res);
+      const row = rows.find((c) => c?.id === jid || c?.jid === jid) ?? rows[0];
+      if (!row) continue;
+
+      const pushName = (row.pushName || row.name || row.verifiedName || row.notify || "").trim();
+      const canonicalJid = (row.id || row.jid || jid) as string;
+      const profilePicUrl = row.profilePicUrl || row.profilePictureUrl || null;
+
+      if (pushName || canonicalJid) {
+        return { jid: canonicalJid, pushName: pushName || undefined, profilePicUrl };
+      }
+    }
+
+    return { jid: data.remoteJid, pushName: undefined, profilePicUrl: null };
+  });
+
+function extractEvoMessageRecords(evoResolved: unknown): any[] {
+  if (!evoResolved) return [];
+  const r = evoResolved as Record<string, unknown>;
+  if (Array.isArray(evoResolved)) return evoResolved;
+  const records = (r.messages as { records?: unknown })?.records;
+  if (Array.isArray(records)) return records;
+  if (Array.isArray(r.messages)) return r.messages as any[];
+  return [];
+}
+
+function mapLocalRow(m: {
+  id: string;
+  content: string;
+  from_me: number;
+  timestamp: string;
+  type: string;
+  raw_message?: string;
+  sender_name?: string | null;
+  participant_jid?: string | null;
+}) {
+  let rawMessage = null;
+  if (m.raw_message) {
+    try {
+      rawMessage = JSON.parse(m.raw_message);
+    } catch {
+      rawMessage = null;
+    }
+  }
+  return {
+    id: m.id,
+    content: m.content,
+    from_me: m.from_me,
+    timestamp: m.timestamp,
+    type: m.type,
+    sender_name: m.sender_name ?? null,
+    participant_jid: m.participant_jid ?? null,
+    raw_message: rawMessage,
+  };
+}
+
+function mapEvoRow(m: any) {
+  const id = m.key?.id || m.id;
+  if (!id) return null;
+
+  let type = m.messageType || m.type || "text";
+  if (m.message && !m.messageType) {
+    const keys = Object.keys(m.message).filter((k) => k !== "messageContextInfo");
+    if (keys.length > 0) type = keys[0];
+  }
+
+  const isGroup = m.key?.remoteJid?.endsWith("@g.us");
+  const ts = m.messageTimestamp ?? m.timestamp;
+  const tsMs = typeof ts === "number" ? (ts < 1e12 ? ts * 1000 : ts) : Date.now();
+
+  return {
+    id,
+    content: m.message?.conversation || m.message?.extendedTextMessage?.text || m.content || "",
+    from_me: m.key?.fromMe ? 1 : 0,
+    timestamp: new Date(tsMs).toISOString(),
+    type,
+    sender_name: isGroup ? m.pushName || null : null,
+    participant_jid: isGroup ? resolveParticipantJid(m.key) : null,
+    raw_message: {
+      key: m.key,
+      message: m.message,
+      messageTimestamp: m.messageTimestamp,
+    },
+  };
+}
+
+function mergeMessageRows(localArr: any[], evoMsgs: any[]) {
+  const msgMap = new Map<string, any>();
+  for (const m of evoMsgs) {
+    const row = mapEvoRow(m);
+    if (row) msgMap.set(row.id, row);
+  }
+  for (const m of localArr) {
+    msgMap.set(m.id, mapLocalRow(m));
+  }
+  return Array.from(msgMap.values()).sort(
+    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
+  );
+}
+
 export const findMessages = createServerFn({ method: "GET" })
   .inputValidator((input) =>
     z
       .object({
         instanceName: InstanceName,
         remoteJid: z.string(),
+        remoteJidAlt: z.string().optional(),
+        lastMessageKey: z
+          .object({
+            remoteJid: z.string().optional(),
+            remoteJidAlt: z.string().optional(),
+            senderPn: z.string().optional(),
+            participant: z.string().optional(),
+            participantAlt: z.string().optional(),
+          })
+          .optional(),
         limit: z.number().int().min(1).max(200).default(40),
       })
       .parse(input),
@@ -627,35 +769,37 @@ export const findMessages = createServerFn({ method: "GET" })
       ...((globalThis as any).env || {}),
     };
     const dbInstance = env.DB || env.ggailabs_leadflow || (globalThis as any).DB;
-    let queryJid = data.remoteJid;
+
+    const { DatabaseService } = await import("./services/db.service");
+    let queryJids = [data.remoteJid];
     if (dbInstance) {
-      const db = new (await import("./services/db.service")).DatabaseService(dbInstance);
-      queryJid = await db.resolveCanonicalChatJid(data.instanceName, data.remoteJid);
+      const db = new DatabaseService(dbInstance);
+      queryJids = await db.getMessageQueryJids(
+        data.instanceName,
+        data.remoteJid,
+        data.remoteJidAlt,
+        data.lastMessageKey ?? null,
+      );
+    } else {
+      queryJids = collectMessageQueryJids(data.remoteJid, {
+        remoteJidAlt: data.remoteJidAlt,
+        lastMessageKey: data.lastMessageKey ?? null,
+      });
     }
 
-    const evoPromise = evolutionFetch<any>({
-      method: "POST",
-      path: `/chat/findMessages/${encodeURIComponent(data.instanceName)}`,
-      body: {
-        where: { key: { remoteJid: queryJid } },
-        limit: data.limit,
-      },
-      ignore404: true,
-    });
+    const uniqueJids = [...new Set(queryJids.filter(Boolean))].slice(0, 12);
 
     const localPromise = (async () => {
       try {
         if (dbInstance) {
-          const db = new (await import("./services/db.service")).DatabaseService(dbInstance);
-          const primary = await db.getMessagesSmart(queryJid, data.limit);
-          if (queryJid !== data.remoteJid) {
-            const alt = await db.getMessagesSmart(data.remoteJid, data.limit);
-            const seen = new Set(primary.map((m: { id: string }) => m.id));
-            for (const m of alt) {
-              if (!seen.has(m.id)) primary.push(m);
-            }
-          }
-          return primary;
+          const db = new DatabaseService(dbInstance);
+          return db.getMessagesForChat(
+            data.instanceName,
+            data.remoteJid,
+            data.limit,
+            data.remoteJidAlt,
+            data.lastMessageKey ?? null,
+          );
         }
       } catch (err) {
         console.error("[findMessages] Local DB error:", err);
@@ -663,124 +807,63 @@ export const findMessages = createServerFn({ method: "GET" })
       return [] as any[];
     })();
 
+    const fetchEvoForJid = async (jid: string) => {
+      const bodies = [
+        { where: { key: { remoteJid: jid } }, limit: data.limit },
+        { where: { remoteJid: jid }, limit: data.limit },
+      ];
+      for (const body of bodies) {
+        try {
+          const res = await evolutionFetch<any>({
+            method: "POST",
+            path: `/chat/findMessages/${encodeURIComponent(data.instanceName)}`,
+            body,
+            ignore404: true,
+          });
+          const arr = extractEvoMessageRecords(res);
+          if (arr.length > 0) return res;
+        } catch {
+          // try next body shape
+        }
+      }
+      return null;
+    };
+
+    const evoPromise = Promise.all(uniqueJids.map((jid) => fetchEvoForJid(jid)));
+
     const localArr = await localPromise;
 
+    const evoTimeoutMs = localArr.length > 0 ? 1500 : 4500;
     const evoRace = await Promise.race([
       evoPromise
         .then((value) => ({ kind: "ok" as const, value }))
         .catch((error) => ({ kind: "error" as const, error })),
       new Promise<{ kind: "timeout" }>((resolve) =>
-        setTimeout(() => resolve({ kind: "timeout" }), 1500),
+        setTimeout(() => resolve({ kind: "timeout" }), evoTimeoutMs),
       ),
     ]);
 
-    // If Evolution is slow but we already have local history, return immediately.
     if (evoRace.kind === "timeout" && localArr.length > 0) {
-      return localArr
-        .map((m: any) => {
-          // Parse raw_message JSON if available
-          let rawMessage = null;
-          if (m.raw_message) {
-            try {
-              rawMessage = JSON.parse(m.raw_message);
-            } catch {
-              rawMessage = null;
-            }
-          }
-          return {
-            id: m.id,
-            content: m.content,
-            from_me: m.from_me,
-            timestamp: m.timestamp,
-            type: m.type,
-            sender_name: m.sender_name ?? null,
-            participant_jid: m.participant_jid ?? null,
-            raw_message: rawMessage,
-          };
-        })
-        .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+      return mergeMessageRows(localArr, []);
     }
 
-    let evoResolved: any = null;
+    let evoResolvedList: unknown[] = [];
     if (evoRace.kind === "ok") {
-      evoResolved = evoRace.value;
+      evoResolvedList = evoRace.value;
     } else if (evoRace.kind === "timeout") {
       try {
-        evoResolved = await evoPromise;
+        evoResolvedList = await evoPromise;
       } catch {
-        evoResolved = null;
+        evoResolvedList = [];
       }
     }
 
-    // Safely extract the array from Evolution's variable response structures
-    let evoMsgs: any[] = [];
-    if (evoResolved) {
-      if (Array.isArray(evoResolved)) {
-        evoMsgs = evoResolved;
-      } else if (Array.isArray(evoResolved?.messages?.records)) {
-        evoMsgs = evoResolved.messages.records;
-      } else if (Array.isArray(evoResolved?.messages)) {
-        evoMsgs = evoResolved.messages;
-      }
+    const evoMsgs: any[] = [];
+    for (const res of evoResolvedList) {
+      evoMsgs.push(...extractEvoMessageRecords(res));
     }
 
-    // 3. Merge and deduplicate
-    const msgMap = new Map<string, any>();
-
-    // Process Evolution messages
-    evoMsgs.forEach((m: any) => {
-      const id = m.key?.id || m.id;
-
-      let type = m.messageType || m.type || "text";
-      if (m.message && !m.messageType) {
-        const keys = Object.keys(m.message).filter((k) => k !== "messageContextInfo");
-        if (keys.length > 0) type = keys[0];
-      }
-
-      const isGroup = m.key?.remoteJid?.endsWith("@g.us");
-
-      msgMap.set(id, {
-        id,
-        content: m.message?.conversation || m.message?.extendedTextMessage?.text || m.content || "",
-        from_me: m.key?.fromMe ? 1 : 0,
-        timestamp: new Date((m.messageTimestamp || Date.now() / 1000) * 1000).toISOString(),
-        type,
-        sender_name: isGroup ? m.pushName || null : null,
-        participant_jid: isGroup ? resolveParticipantJid(m.key) : null,
-        raw_message: {
-          key: m.key,
-          message: m.message,
-          messageTimestamp: m.messageTimestamp,
-        },
-      });
-    });
-
-    // Process Local messages (overwrite if ID matches, or add if new)
-    localArr.forEach((m: any) => {
-      // Parse raw_message JSON if available
-      let rawMessage = null;
-      if (m.raw_message) {
-        try {
-          rawMessage = JSON.parse(m.raw_message);
-        } catch {
-          rawMessage = null;
-        }
-      }
-      msgMap.set(m.id, {
-        id: m.id,
-        content: m.content,
-        from_me: m.from_me,
-        timestamp: m.timestamp,
-        type: m.type,
-        sender_name: m.sender_name ?? null,
-        participant_jid: m.participant_jid ?? null,
-        raw_message: rawMessage,
-      });
-    });
-
-    return Array.from(msgMap.values()).sort(
-      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
-    );
+    return mergeMessageRows(localArr, evoMsgs);
   });
 
 export const getMediaData = createServerFn({ method: "POST" })

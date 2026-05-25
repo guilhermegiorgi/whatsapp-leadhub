@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -11,6 +11,7 @@ import {
   deleteMessage,
   findChats,
   findMessages as findMessagesEvo,
+  findContactProfile,
   listInstances,
   checkIsWhatsapp,
   markMessageAsRead,
@@ -19,10 +20,11 @@ import {
 import {
   isLidJid,
   resolveChatJid,
+  resolveMessageKeyJid,
   resolveMentionsInText,
   resolveParticipantDisplayName,
 } from "@/lib/whatsapp-jid";
-import { getActiveInstance } from "@/components/evolution/InstancesPanel";
+import { getActiveInstance, setActiveInstance } from "@/components/evolution/InstancesPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
@@ -83,6 +85,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Link } from "@tanstack/react-router";
 import {
   ensureContact,
@@ -93,15 +96,29 @@ import {
   getInboxChatsFromDb,
   getLidPhoneMap,
   getInstances,
+  updateInstanceOrder,
   getPrompts,
   requalifyLead,
   getConversationCategorySettings,
   dispatchLead,
   getDispatchSettings,
 } from "@/lib/server-functions";
-import { STATUS_LABELS } from "@/lib/lead-constants";
-import { DEFAULT_CONVERSATION_CATEGORIES } from "@/lib/defaults/conversation-categories";
-import { setActiveInstance } from "@/components/evolution/InstancesPanel";
+import { STATUS_LABELS, type LeadStatus } from "@/lib/lead-constants";
+import {
+  DEFAULT_CONVERSATION_CATEGORIES,
+  conversationCategoryBadgeClass,
+  formatConversationCategoryLabel,
+} from "@/lib/defaults/conversation-categories";
+import { InstanceOrderPills } from "@/components/inbox/InstanceOrderPills";
+import { pickInstanceName, type EvoInstance } from "@/lib/evolution-instance";
+import { ensureUserJid } from "@/lib/phone-format";
+import {
+  clearLegacyInstanceOrder,
+  getPrimaryInstance,
+  instanceOrderFromDb,
+  readLegacyInstanceOrder,
+  sortInstancesByOrder,
+} from "@/lib/instance-order";
 
 export const Route = createFileRoute("/inbox")({
   head: () => ({
@@ -117,11 +134,18 @@ export const Route = createFileRoute("/inbox")({
 
 type Chat = {
   remoteJid: string;
+  /** LID ou telefone alternativo quando remoteJid foi normalizado */
+  remoteJidAlt?: string;
+  /** Instância dona do contato no DB (pode diferir da aba ativa) */
+  sourceInstanceId?: string;
   pushName?: string;
   profilePicUrl?: string | null;
   unreadCount?: number;
   leadCategory?: string;
-  leadStatus?: "novo" | "negociacao" | "qualificado" | "perdido";
+  leadStatus?: LeadStatus;
+  leadTags?: string[];
+  leadScore?: number;
+  aiEnabled?: number;
   isGroup?: boolean;
   groupName?: string;
   lastSenderName?: string;
@@ -149,6 +173,48 @@ function jidToPhone(jid: string): string {
 function phoneToJid(phone: string): string {
   const d = phone.replace(/\D+/g, "");
   return `${d}@s.whatsapp.net`;
+}
+
+/** Evolution target: full group JID or phone digits for 1:1 */
+function messageNumberFromJid(jid: string): string {
+  return jid.endsWith("@g.us") ? jid : jidToPhone(jid);
+}
+
+function slugRowId(text: string, fallback: string): string {
+  const s = text
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_|_$/g, "");
+  return (s || fallback).slice(0, 80);
+}
+
+async function readFileAsBase64(file: File): Promise<{ base64: string; mimetype: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result as string;
+      const comma = dataUrl.indexOf(",");
+      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      resolve({ base64, mimetype: file.type || "application/octet-stream" });
+    };
+    reader.onerror = () => reject(new Error("Falha ao ler o arquivo"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function readImageFileAsPayload(
+  file: File,
+): Promise<{ media: string; mimetype: string; mediatype: "image" | "document" }> {
+  const { base64, mimetype } = await readFileAsBase64(file);
+  const isImage = mimetype.startsWith("image/");
+  return {
+    media: base64,
+    mimetype: isImage ? mimetype : "application/octet-stream",
+    mediatype: isImage ? "image" : "document",
+  };
 }
 function normalizeChatJid(jid: string): string {
   let n = jid.split("@")[0].replace(/\D/g, "");
@@ -244,13 +310,94 @@ function toFilterCategory(raw?: string): string {
 }
 
 function getLeadCategoryLabel(raw?: string): string {
-  const v = normalizeLeadCategory(raw);
-  if (v === "group") return "GRUPO";
-  if (v === "lead") return "LEAD";
-  if (v === "personal") return "PESSOAL";
-  if (v === "business") return "EMPRESA";
-  if (!v) return "LEAD";
-  return v.toUpperCase();
+  return formatConversationCategoryLabel(raw);
+}
+
+function ConversationCategoryBadge({
+  category,
+  className,
+}: {
+  category?: string;
+  className?: string;
+}) {
+  const cat = toFilterCategory(category || "lead");
+  return (
+    <span
+      className={cn(
+        "px-1.5 py-0.5 rounded border text-[8px] font-black uppercase tracking-wider shrink-0",
+        conversationCategoryBadgeClass(cat),
+        className,
+      )}
+    >
+      {getLeadCategoryLabel(cat)}
+    </span>
+  );
+}
+
+function chatFilterCategory(chat: Chat): string {
+  return toFilterCategory(
+    chat.leadCategory || (chat.remoteJid.endsWith("@g.us") ? "group" : "lead"),
+  );
+}
+
+function resolveChatMessageQuery(
+  chat: Chat,
+  profileCanonicalJid?: string,
+): {
+  remoteJid: string;
+  remoteJidAlt?: string;
+  lastMessageKey?: {
+    remoteJid?: string;
+    remoteJidAlt?: string;
+    senderPn?: string;
+    fromMe?: boolean;
+    id?: string;
+  };
+} {
+  const key = chat.lastMessage?.key;
+  const fromKey = key ? resolveMessageKeyJid(key) : null;
+  const keyRaw = key?.remoteJid;
+
+  let remoteJid = ensureUserJid(chat.remoteJid);
+  if (fromKey) remoteJid = ensureUserJid(fromKey);
+  else if (profileCanonicalJid && !isLidJid(profileCanonicalJid)) {
+    remoteJid = ensureUserJid(profileCanonicalJid);
+  } else if (keyRaw && !isLidJid(keyRaw)) remoteJid = ensureUserJid(keyRaw);
+
+  const alt = new Set<string>();
+  const addAlt = (j?: string | null) => {
+    if (!j || j === remoteJid) return;
+    alt.add(ensureUserJid(j));
+  };
+  addAlt(chat.remoteJid);
+  addAlt(chat.remoteJidAlt);
+  addAlt(keyRaw);
+  addAlt(key?.remoteJidAlt);
+  addAlt(key?.senderPn as string | undefined);
+
+  return {
+    remoteJid,
+    remoteJidAlt: [...alt][0],
+    lastMessageKey: key,
+  };
+}
+
+function previewMessageRowFromChat(chat: Chat): any | null {
+  const text = extractText(chat.lastMessage?.message);
+  const key = chat.lastMessage?.key;
+  if (!text && !key?.id) return null;
+  const d = tsToDate(chat.lastMessage?.messageTimestamp ?? chat.updatedAt);
+  return {
+    id: key?.id || `preview-${normalizeChatJid(chat.remoteJid)}`,
+    content: text || "—",
+    from_me: key?.fromMe ? 1 : 0,
+    timestamp: d?.toISOString() || new Date().toISOString(),
+    type: "text",
+    sender_name: chat.lastMessage?.pushName || null,
+    participant_jid: null,
+    raw_message: chat.lastMessage,
+    _previewOnly: true,
+  };
 }
 function extractText(message: any): string {
   if (!message) return "";
@@ -296,9 +443,121 @@ function getQuickFilterStorageKey(instance: string): string {
   return `inbox:quick-category-filter:${instance}`;
 }
 
+type InboxSegmentFilters = {
+  statuses: LeadStatus[];
+  tags: string[];
+  scoreBand: "all" | "hot" | "warm" | "cold";
+  unreadOnly: boolean;
+  chatKind: "all" | "contacts" | "groups";
+  aiEnabledOnly: boolean | null;
+};
+
+const EMPTY_SEGMENT_FILTERS: InboxSegmentFilters = {
+  statuses: [],
+  tags: [],
+  scoreBand: "all",
+  unreadOnly: false,
+  chatKind: "all",
+  aiEnabledOnly: null,
+};
+
+const LEAD_STATUSES: LeadStatus[] = ["novo", "negociacao", "qualificado", "perdido"];
+
+function getSegmentFilterStorageKey(instance: string): string {
+  return `inbox:segment-filter:${instance}`;
+}
+
+function parseTagsFromMetadata(metadata?: string): string[] {
+  if (!metadata) return [];
+  try {
+    const parsed = JSON.parse(metadata);
+    if (!Array.isArray(parsed?.tags)) return [];
+    return parsed.tags
+      .map((t: unknown) => (typeof t === "string" ? t.trim().toLowerCase() : ""))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function isSegmentFilterActive(filters: InboxSegmentFilters): boolean {
+  return (
+    filters.statuses.length > 0 ||
+    filters.tags.length > 0 ||
+    filters.scoreBand !== "all" ||
+    filters.unreadOnly ||
+    filters.chatKind !== "all" ||
+    filters.aiEnabledOnly !== null
+  );
+}
+
+function chatMatchesSegmentFilters(
+  chat: Chat,
+  filters: InboxSegmentFilters,
+  unreadCount: number,
+): boolean {
+  if (filters.chatKind === "groups" && !chat.isGroup) return false;
+  if (filters.chatKind === "contacts" && chat.isGroup) return false;
+  if (filters.unreadOnly && unreadCount <= 0) return false;
+
+  if (!chat.isGroup && filters.statuses.length > 0) {
+    const st = chat.leadStatus || "novo";
+    if (!filters.statuses.includes(st)) return false;
+  }
+
+  if (filters.tags.length > 0) {
+    const chatTags = new Set((chat.leadTags || []).map((t) => t.toLowerCase()));
+    if (!filters.tags.some((t) => chatTags.has(t.toLowerCase()))) return false;
+  }
+
+  if (!chat.isGroup && filters.scoreBand !== "all") {
+    const score = chat.leadScore ?? 0;
+    if (filters.scoreBand === "hot" && score <= 70) return false;
+    if (filters.scoreBand === "warm" && (score <= 30 || score > 70)) return false;
+    if (filters.scoreBand === "cold" && score > 30) return false;
+  }
+
+  if (!chat.isGroup && filters.aiEnabledOnly !== null) {
+    const on = chat.aiEnabled === 1;
+    if (filters.aiEnabledOnly && !on) return false;
+    if (!filters.aiEnabledOnly && on) return false;
+  }
+
+  return true;
+}
+
+type LeadSegmentFields = {
+  status?: LeadStatus;
+  category?: string;
+  tags?: string[];
+  score?: number;
+  ai_enabled?: number;
+};
+
+function applyLeadSegmentFields(chat: Chat, lead?: LeadSegmentFields) {
+  if (!lead) return;
+  if (lead.status) chat.leadStatus = lead.status;
+  if (lead.category) chat.leadCategory = normalizeLeadCategory(lead.category);
+  if (lead.tags?.length) chat.leadTags = lead.tags;
+  if (typeof lead.score === "number" && Number.isFinite(lead.score)) chat.leadScore = lead.score;
+  if (lead.ai_enabled !== undefined) chat.aiEnabled = lead.ai_enabled === 1 ? 1 : 0;
+}
+
+function applyDbContactSegmentFields(
+  chat: Chat,
+  row: { score?: number; ai_enabled?: number; metadata?: string },
+) {
+  const tags = parseTagsFromMetadata(row.metadata);
+  if (tags.length) chat.leadTags = tags;
+  if (typeof row.score === "number" && Number.isFinite(row.score)) chat.leadScore = row.score;
+  else if (row.score != null) chat.leadScore = Number(row.score) || 0;
+  if (row.ai_enabled !== undefined) chat.aiEnabled = row.ai_enabled === 1 ? 1 : 0;
+}
+
 /* ------------------------------ Main Page -------------------------------- */
 
 function InboxPage() {
+  const navigate = useNavigate();
   const instance = useActiveInstance();
   const [selectedJid, setSelectedJid] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -306,6 +565,9 @@ function InboxPage() {
   const [showInsights, setShowInsights] = useState(true);
   const [seenByChat, setSeenByChat] = useState<Record<string, number>>({});
   const [quickFilterCategories, setQuickFilterCategories] = useState<string[] | null>(null);
+  const [segmentFilters, setSegmentFilters] = useState<InboxSegmentFilters>(EMPTY_SEGMENT_FILTERS);
+  const queryClient = useQueryClient();
+  const updateInstanceOrderFn = useServerFn(updateInstanceOrder);
 
   const findChatsFn = useServerFn(findChats);
   const findMessagesEvoFn = useServerFn(findMessagesEvo);
@@ -372,34 +634,140 @@ function InboxPage() {
   }, [dbInstancesQ.data]);
 
   const realInstanceNames = useMemo(() => {
-    const arr = (evoInstancesQ.data?.instances ?? []) as Array<{
-      instanceName?: string;
-      name?: string;
-      instance?: { instanceName?: string };
-    }>;
-    return arr
-      .map((i) => i.instanceName ?? i.instance?.instanceName ?? i.name ?? "")
-      .filter(Boolean);
+    const arr = (evoInstancesQ.data?.instances ?? []) as EvoInstance[];
+    return arr.map((i) => pickInstanceName(i)).filter(Boolean);
   }, [evoInstancesQ.data]);
 
-  useEffect(() => {
-    if (!realInstanceNames.length) return;
-    if (instance && realInstanceNames.includes(instance)) return;
-    setActiveInstance(realInstanceNames[0]);
-    setSelectedJid(null);
-  }, [instance, realInstanceNames]);
+  const dbInstanceOrder = useMemo(
+    () => instanceOrderFromDb((dbInstancesQ.data ?? []) as Array<{ name: string; display_order?: number }>),
+    [dbInstancesQ.data],
+  );
 
-  // Troca de instância: limpa filtro salvo (evita ficar preso em "só grupos")
+  const orderedInstanceNames = useMemo(
+    () => sortInstancesByOrder(realInstanceNames, dbInstanceOrder),
+    [realInstanceNames, dbInstanceOrder],
+  );
+
+  const reorderInstancesMut = useMutation({
+    mutationFn: (order: string[]) => updateInstanceOrderFn({ data: order }),
+    onSuccess: (data, order) => {
+      if (data && typeof data === "object" && "ok" in data && data.ok === false) {
+        toast.error("Rode a migration D1: 0007_instance_display_order");
+        return;
+      }
+      queryClient.setQueryData(
+        ["instances", "aliases"],
+        (prev: Array<{ name: string; display_order?: number }> | undefined) => {
+          if (!prev?.length) return prev;
+          const orderIndex = new Map(order.map((n, i) => [n, i]));
+          return [...prev]
+            .map((row) => ({
+              ...row,
+              display_order: orderIndex.has(row.name)
+                ? orderIndex.get(row.name)
+                : row.display_order,
+            }))
+            .sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0));
+        },
+      );
+    },
+    onError: (e: Error) => toast.error(`Erro ao salvar ordem: ${e.message}`),
+  });
+
+  const legacyOrderMigratedRef = useRef(false);
+  const reorderMutRef = useRef(reorderInstancesMut);
+  reorderMutRef.current = reorderInstancesMut;
+
+  // Migra ordem antiga do localStorage → D1 (uma vez)
+  useEffect(() => {
+    if (legacyOrderMigratedRef.current || !dbInstancesQ.data?.length) return;
+    const legacy = readLegacyInstanceOrder();
+    if (!legacy.length) return;
+    const allDefault = dbInstancesQ.data.every(
+      (i: { display_order?: number }) => (i.display_order ?? 0) === 0,
+    );
+    if (!allDefault) {
+      clearLegacyInstanceOrder();
+      legacyOrderMigratedRef.current = true;
+      return;
+    }
+    const merged = sortInstancesByOrder(
+      realInstanceNames.length ? realInstanceNames : dbInstanceOrder,
+      legacy,
+    );
+    if (!merged.length) return;
+    legacyOrderMigratedRef.current = true;
+    reorderMutRef.current.mutate(merged, {
+      onSuccess: () => clearLegacyInstanceOrder(),
+    });
+  }, [dbInstancesQ.data, realInstanceNames, dbInstanceOrder]);
+
+  useEffect(() => {
+    if (!orderedInstanceNames.length) return;
+    if (instance && orderedInstanceNames.includes(instance)) return;
+    const primary = getPrimaryInstance(realInstanceNames, dbInstanceOrder);
+    if (primary) setActiveInstance(primary);
+    setSelectedJid(null);
+  }, [instance, orderedInstanceNames, realInstanceNames, dbInstanceOrder]);
+
+  const handleInstanceReorder = (order: string[]) => {
+    reorderInstancesMut.mutate(order);
+    if (instance && !order.includes(instance) && order[0]) {
+      setActiveInstance(order[0]);
+      setSelectedJid(null);
+    }
+  };
+
+  // Troca de instância: recarrega filtros salvos dessa instância
   useEffect(() => {
     setQuickFilterCategories(null);
-    if (instance && typeof window !== "undefined") {
-      try {
-        window.localStorage.removeItem(getQuickFilterStorageKey(instance));
-      } catch {
-        // ignore
+    setSegmentFilters(EMPTY_SEGMENT_FILTERS);
+    if (!instance || typeof window === "undefined") return;
+    try {
+      const segRaw = window.localStorage.getItem(getSegmentFilterStorageKey(instance));
+      if (segRaw) {
+        const parsed = JSON.parse(segRaw) as Partial<InboxSegmentFilters>;
+        setSegmentFilters({
+          statuses: Array.isArray(parsed.statuses)
+            ? parsed.statuses.filter((s): s is LeadStatus => LEAD_STATUSES.includes(s as LeadStatus))
+            : [],
+          tags: Array.isArray(parsed.tags)
+            ? parsed.tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean)
+            : [],
+          scoreBand:
+            parsed.scoreBand === "hot" ||
+            parsed.scoreBand === "warm" ||
+            parsed.scoreBand === "cold"
+              ? parsed.scoreBand
+              : "all",
+          unreadOnly: Boolean(parsed.unreadOnly),
+          chatKind:
+            parsed.chatKind === "contacts" || parsed.chatKind === "groups"
+              ? parsed.chatKind
+              : "all",
+          aiEnabledOnly:
+            parsed.aiEnabledOnly === true || parsed.aiEnabledOnly === false
+              ? parsed.aiEnabledOnly
+              : null,
+        });
       }
+    } catch {
+      setSegmentFilters(EMPTY_SEGMENT_FILTERS);
     }
   }, [instance]);
+
+  useEffect(() => {
+    if (!instance || typeof window === "undefined") return;
+    try {
+      if (!isSegmentFilterActive(segmentFilters)) {
+        window.localStorage.removeItem(getSegmentFilterStorageKey(instance));
+        return;
+      }
+      window.localStorage.setItem(getSegmentFilterStorageKey(instance), JSON.stringify(segmentFilters));
+    } catch {
+      // ignore
+    }
+  }, [instance, segmentFilters]);
 
   const chatsQ = useQuery({
     queryKey: ["evo", "chats", instance],
@@ -414,15 +782,7 @@ function InboxPage() {
 
       const evoArr: any[] = Array.isArray(evoData) ? evoData : ((evoData as any)?.chats ?? []);
       const evoMap = new Map<string, Chat>();
-      const leadsByNorm = new Map<
-        string,
-        {
-          status?: "novo" | "negociacao" | "qualificado" | "perdido";
-          name?: string;
-          jid: string;
-          category?: string;
-        }
-      >();
+      const leadsByNorm = new Map<string, LeadSegmentFields & { name?: string; jid: string }>();
 
       const normalizeContactName = (n?: string) =>
         (n || "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -434,6 +794,9 @@ function InboxPage() {
           name: l.name,
           jid: l.jid,
           category: normalizeLeadCategory((l as any).category || "lead"),
+          tags: Array.isArray((l as any).tags) ? (l as any).tags : [],
+          score: typeof (l as any).score === "number" ? (l as any).score : Number((l as any).score) || 0,
+          ai_enabled: (l as any).ai_enabled === 1 ? 1 : 0,
         });
       });
 
@@ -502,16 +865,20 @@ function InboxPage() {
             updatedAt: row.last_timestamp || row.updated_at,
           });
         }
-        upsertChat(norm, {
-          remoteJid: row.jid,
+        const dbChat: Chat = {
+          remoteJid: ensureUserJid(row.jid),
+          sourceInstanceId: row.instance_id,
           pushName: dbName,
           unreadCount: 0,
           isGroup,
           groupName: isGroup ? dbName : undefined,
           leadCategory: normalizeLeadCategory(row.type || (isGroup ? "group" : "lead")),
-          leadStatus: row.status ?? "novo",
+          leadStatus: (row.status as LeadStatus) ?? "novo",
           updatedAt: row.last_timestamp || row.updated_at,
-        });
+        };
+        applyDbContactSegmentFields(dbChat, row);
+        applyLeadSegmentFields(dbChat, leadsByNorm.get(norm));
+        upsertChat(norm, dbChat);
       });
 
       // 2. Leads locais sem conversa no DB ainda
@@ -522,13 +889,16 @@ function InboxPage() {
         if (evoMap.has(norm)) {
           const chat = evoMap.get(norm)!;
           if (!chat.isGroup && l.name) chat.pushName = l.name;
-          if (l.status) chat.leadStatus = l.status;
-          if ((l as any).category) {
-            chat.leadCategory = normalizeLeadCategory((l as any).category);
-          }
+          applyLeadSegmentFields(chat, {
+            status: l.status,
+            category: normalizeLeadCategory((l as any).category || "lead"),
+            tags: Array.isArray((l as any).tags) ? (l as any).tags : [],
+            score: typeof (l as any).score === "number" ? (l as any).score : Number((l as any).score) || 0,
+            ai_enabled: (l as any).ai_enabled === 1 ? 1 : 0,
+          });
           return;
         }
-        upsertChat(norm, {
+        const leadChat: Chat = {
           remoteJid: l.jid,
           pushName: l.name,
           unreadCount: 0,
@@ -539,7 +909,15 @@ function InboxPage() {
           ),
           leadStatus: l.status ?? "novo",
           updatedAt: l.updated_at,
+        };
+        applyLeadSegmentFields(leadChat, {
+          status: l.status,
+          category: (l as any).category,
+          tags: (l as any).tags,
+          score: (l as any).score,
+          ai_enabled: (l as any).ai_enabled,
         });
+        upsertChat(norm, leadChat);
       });
 
       // Índice nome → chat com JID de telefone (para fundir LID duplicado)
@@ -626,11 +1004,28 @@ function InboxPage() {
           const evoUpdated = lastMessageTimestamp(c);
           if (evoUpdated) existing.updatedAt = evoUpdated;
           if (isGroup && lastSenderName) existing.lastSenderName = lastSenderName;
+          applyLeadSegmentFields(existing, leadsByNorm.get(norm));
           return;
         }
 
-        upsertChat(norm, {
+        const rawForAlt = typeof rawJid === "string" ? rawJid : null;
+        const altFromEvo =
+          (typeof c.remoteJidAlt === "string" && c.remoteJidAlt !== jid ? c.remoteJidAlt : null) ||
+          (c.lastMessage?.key?.remoteJid &&
+          c.lastMessage.key.remoteJid !== jid &&
+          (isLidJid(c.lastMessage.key.remoteJid) || isLidJid(jid))
+            ? c.lastMessage.key.remoteJid
+            : null);
+        const remoteJidAlt =
+          rawForAlt && rawForAlt !== jid
+            ? rawForAlt
+            : altFromEvo && altFromEvo !== jid
+              ? altFromEvo
+              : undefined;
+
+        const evoChat: Chat = {
           remoteJid: jid,
+          remoteJidAlt,
           pushName: pName,
           profilePicUrl: c.profilePicUrl ?? c.profilePictureUrl ?? null,
           unreadCount: Number.isFinite(unreadNum) && unreadNum > 0 ? unreadNum : 0,
@@ -641,7 +1036,9 @@ function InboxPage() {
           leadStatus: leadsByNorm.get(norm)?.status ?? "novo",
           lastMessage: c.lastMessage,
           updatedAt: c.updatedAt ?? c.updated_at,
-        });
+        };
+        applyLeadSegmentFields(evoChat, leadsByNorm.get(norm));
+        upsertChat(norm, evoChat);
       });
 
       // Remove LID órfão quando já existe o mesmo contato por telefone/nome
@@ -675,10 +1072,7 @@ function InboxPage() {
 
       // Contatos 1:1 ainda sem preview: busca última msg na Evolution (leads antigos fora do findChats)
       const stale1to1 = [...evoMap.values()].filter(
-        (c) =>
-          !c.isGroup &&
-          !isLidJid(c.remoteJid) &&
-          !extractText(c.lastMessage?.message),
+        (c) => !c.isGroup && !extractText(c.lastMessage?.message),
       );
       const toRefresh = stale1to1.slice(0, 12);
       if (toRefresh.length > 0) {
@@ -686,7 +1080,12 @@ function InboxPage() {
           toRefresh.map(async (chat) => {
             try {
               const msgs = await findMessagesEvoFn({
-                data: { instanceName: instance!, remoteJid: chat.remoteJid, limit: 5 },
+                data: {
+                  instanceName: instance!,
+                  remoteJid: chat.remoteJid,
+                  remoteJidAlt: chat.remoteJidAlt,
+                  limit: 5,
+                },
               });
               const arr = Array.isArray(msgs) ? msgs : [];
               const latest = arr[arr.length - 1];
@@ -714,6 +1113,10 @@ function InboxPage() {
             }
           }),
         );
+      }
+
+      for (const [norm, chat] of evoMap.entries()) {
+        applyLeadSegmentFields(chat, leadsByNorm.get(norm));
       }
 
       const seenRemoteJids = new Set<string>();
@@ -760,13 +1163,29 @@ function InboxPage() {
     });
   }, [chatsQ.data, seenByChat]);
 
+  const configuredCategories = useMemo(() => {
+    const fromServer = (categorySettingsQ.data as any)?.categories;
+    const base =
+      Array.isArray(fromServer) && fromServer.length > 0
+        ? fromServer.map((c: string) => toFilterCategory(c))
+        : [...DEFAULT_CONVERSATION_CATEGORIES];
+    return new Set(base.filter(Boolean));
+  }, [categorySettingsQ.data]);
+
   const visibleCategories = useMemo(() => {
     const fromServer = (categorySettingsQ.data as any)?.visibleCategories;
-    if (Array.isArray(fromServer) && fromServer.length > 0) {
-      return new Set(fromServer.map((c: string) => toFilterCategory(c)));
-    }
-    return new Set(["lead", "group"]);
-  }, [categorySettingsQ.data]);
+    const base =
+      Array.isArray(fromServer) && fromServer.length > 0
+        ? fromServer.map((c: string) => toFilterCategory(c))
+        : [...configuredCategories];
+    return new Set(base.filter(Boolean));
+  }, [categorySettingsQ.data, configuredCategories]);
+
+  const categoriesInChats = useMemo(() => {
+    const s = new Set<string>();
+    for (const c of chats) s.add(chatFilterCategory(c));
+    return s;
+  }, [chats]);
 
   useEffect(() => {
     if (!instance || typeof window === "undefined") {
@@ -811,29 +1230,59 @@ function InboxPage() {
     }
   }, [instance, quickFilterCategories]);
 
-  const availableQuickFilterCategories = useMemo(
-    () => Array.from(visibleCategories.values()).sort((a, b) => a.localeCompare(b)),
-    [visibleCategories],
+  const availableQuickFilterCategories = useMemo(() => {
+    const merged = new Set([...configuredCategories, ...categoriesInChats]);
+    return Array.from(merged.values()).sort((a, b) => a.localeCompare(b));
+  }, [configuredCategories, categoriesInChats]);
+
+  const quickFilterActive = useMemo(
+    () => Array.isArray(quickFilterCategories) && quickFilterCategories.length > 0,
+    [quickFilterCategories],
   );
 
-  const effectiveVisibleCategories = useMemo(() => {
-    if (!quickFilterCategories || quickFilterCategories.length === 0) return visibleCategories;
-    return new Set(quickFilterCategories.filter((c) => visibleCategories.has(c)));
-  }, [quickFilterCategories, visibleCategories]);
+  const activeQuickFilterSet = useMemo(() => {
+    if (!quickFilterActive || !quickFilterCategories) return null;
+    return new Set(quickFilterCategories);
+  }, [quickFilterActive, quickFilterCategories]);
 
-  const quickFilterActive = useMemo(() => {
-    if (!quickFilterCategories || quickFilterCategories.length === 0) return false;
-    return quickFilterCategories.length !== availableQuickFilterCategories.length;
-  }, [quickFilterCategories, availableQuickFilterCategories.length]);
+  const segmentFilterOn = useMemo(
+    () => isSegmentFilterActive(segmentFilters),
+    [segmentFilters],
+  );
+
+  const availableSegmentTags = useMemo(() => {
+    const tagSet = new Set<string>();
+    for (const c of chats) {
+      for (const t of c.leadTags || []) tagSet.add(t.toLowerCase());
+    }
+    return Array.from(tagSet.values()).sort((a, b) => a.localeCompare(b));
+  }, [chats]);
+
+  const getChatUnread = (chat: Chat): number => {
+    const unreadNum =
+      typeof chat.unreadCount === "number"
+        ? chat.unreadCount
+        : typeof chat.unreadCount === "string"
+          ? Number(chat.unreadCount)
+          : 0;
+    if (Number.isFinite(unreadNum) && unreadNum > 0) return unreadNum;
+    const inbound = chat.lastMessage?.key?.fromMe === false;
+    const lastTs = tsToDate(chat.lastMessage?.messageTimestamp ?? chat.updatedAt)?.getTime() ?? 0;
+    const seenTs = seenByChat[normalizeChatJid(chat.remoteJid)] ?? 0;
+    return inbound && lastTs > seenTs ? 1 : 0;
+  };
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const byCategory = chats.filter((c) => {
-      const cat = toFilterCategory(
-        c.leadCategory || (c.remoteJid.endsWith("@g.us") ? "group" : "lead"),
+    let byCategory = activeQuickFilterSet
+      ? chats.filter((c) => activeQuickFilterSet.has(chatFilterCategory(c)))
+      : chats;
+
+    if (segmentFilterOn) {
+      byCategory = byCategory.filter((c) =>
+        chatMatchesSegmentFilters(c, segmentFilters, getChatUnread(c)),
       );
-      return effectiveVisibleCategories.has(cat);
-    });
+    }
 
     if (!q) return byCategory;
     // Normalize query for phone search (remove non-digits)
@@ -850,14 +1299,57 @@ function InboxPage() {
       if (formattedPhone.includes(q)) return true;
       return false;
     });
-  }, [chats, query, effectiveVisibleCategories]);
+  }, [chats, query, activeQuickFilterSet, segmentFilterOn, segmentFilters, seenByChat]);
+
+  const chatsAfterCategoryFilter = useMemo(() => {
+    if (!activeQuickFilterSet) return chats;
+    return chats.filter((c) => activeQuickFilterSet.has(chatFilterCategory(c)));
+  }, [chats, activeQuickFilterSet]);
+
+  const hiddenByCategoryFilter = useMemo(
+    () => (quickFilterActive ? chats.length - chatsAfterCategoryFilter.length : 0),
+    [chats.length, chatsAfterCategoryFilter.length, quickFilterActive],
+  );
+
+  const hiddenBySegmentFilter = useMemo(() => {
+    if (!segmentFilterOn) return 0;
+    const visible = chatsAfterCategoryFilter.filter((c) =>
+      chatMatchesSegmentFilters(c, segmentFilters, getChatUnread(c)),
+    );
+    return chatsAfterCategoryFilter.length - visible.length;
+  }, [chatsAfterCategoryFilter, segmentFilterOn, segmentFilters, seenByChat]);
 
   // Auto-select first chat
   useEffect(() => {
     if (!selectedJid && filtered.length > 0) setSelectedJid(filtered[0].remoteJid);
   }, [filtered, selectedJid]);
 
-  const selected = filtered.find((c) => c.remoteJid === selectedJid) ?? null;
+  // Conversa selecionada some do filtro → mantém seleção visível ou avisa
+  const selected = useMemo(() => {
+    const inFiltered = filtered.find((c) => c.remoteJid === selectedJid);
+    if (inFiltered) return inFiltered;
+    return chats.find((c) => c.remoteJid === selectedJid) ?? null;
+  }, [filtered, chats, selectedJid]);
+
+  const ensureCategoryVisibleInFilter = (category: string) => {
+    const cat = toFilterCategory(category);
+    setQuickFilterCategories((prev) => {
+      if (!prev || prev.length === 0) return null;
+      if (prev.includes(cat)) return prev;
+      const next = [...prev, cat];
+      toast.info(`Filtro atualizado: ${getLeadCategoryLabel(cat)} incluído na lista`);
+      return next;
+    });
+  };
+
+  // Conversa aberta não pode sumir da lista por causa do filtro
+  useEffect(() => {
+    if (!selectedJid || !quickFilterActive || !activeQuickFilterSet) return;
+    const chat = chats.find((c) => c.remoteJid === selectedJid);
+    if (!chat) return;
+    const cat = chatFilterCategory(chat);
+    if (!activeQuickFilterSet.has(cat)) ensureCategoryVisibleInFilter(cat);
+  }, [selectedJid, chats, quickFilterActive, activeQuickFilterSet]);
 
   useEffect(() => {
     if (!selected) return;
@@ -966,6 +1458,186 @@ function InboxPage() {
                   >
                     Mostrar todas
                   </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    className="text-[11px] font-semibold"
+                    onClick={() => {
+                      try {
+                        sessionStorage.setItem("settings:activeTab", "conversas");
+                      } catch {
+                        // ignore
+                      }
+                      navigate({ to: "/settings" });
+                    }}
+                  >
+                    <SettingsIcon className="size-3 mr-2 opacity-70" />
+                    Gerenciar categorias…
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    className={cn(
+                      "size-7 rounded-lg border border-border/10 grid place-items-center hover:bg-white/5 transition-all active:scale-90 text-muted-foreground hover:text-foreground relative",
+                      segmentFilterOn && "text-primary border-primary/30 bg-primary/10",
+                    )}
+                    title="Filtros de segmentação"
+                  >
+                    <TagIcon className="size-3" />
+                    {segmentFilterOn && (
+                      <span className="absolute top-1 right-1 size-1.5 rounded-full bg-primary" />
+                    )}
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  align="end"
+                  className="min-w-[260px] max-h-[70vh] overflow-y-auto bg-card border-border/20"
+                >
+                  <DropdownMenuLabel className="text-[10px] uppercase tracking-widest text-muted-foreground">
+                    Segmentação
+                  </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel className="text-[9px] text-muted-foreground font-normal">
+                    Tipo de conversa
+                  </DropdownMenuLabel>
+                  {(
+                    [
+                      { id: "all", label: "Todas" },
+                      { id: "contacts", label: "Só contatos" },
+                      { id: "groups", label: "Só grupos" },
+                    ] as const
+                  ).map((opt) => (
+                    <DropdownMenuCheckboxItem
+                      key={opt.id}
+                      checked={segmentFilters.chatKind === opt.id}
+                      onCheckedChange={(v) => {
+                        if (!v) return;
+                        setSegmentFilters((f) => ({ ...f, chatKind: opt.id }));
+                      }}
+                      className="text-[11px]"
+                    >
+                      {opt.label}
+                    </DropdownMenuCheckboxItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel className="text-[9px] text-muted-foreground font-normal">
+                    Status do lead
+                  </DropdownMenuLabel>
+                  {LEAD_STATUSES.map((st) => (
+                    <DropdownMenuCheckboxItem
+                      key={st}
+                      checked={segmentFilters.statuses.includes(st)}
+                      onCheckedChange={(v) => {
+                        setSegmentFilters((f) => ({
+                          ...f,
+                          statuses: v
+                            ? [...f.statuses, st]
+                            : f.statuses.filter((s) => s !== st),
+                        }));
+                      }}
+                      className="text-[11px]"
+                    >
+                      {STATUS_LABELS[st]}
+                    </DropdownMenuCheckboxItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel className="text-[9px] text-muted-foreground font-normal">
+                    Score (IA)
+                  </DropdownMenuLabel>
+                  {(
+                    [
+                      { id: "all", label: "Qualquer score" },
+                      { id: "hot", label: "Quente (> 70)" },
+                      { id: "warm", label: "Morno (31–70)" },
+                      { id: "cold", label: "Frio (≤ 30)" },
+                    ] as const
+                  ).map((opt) => (
+                    <DropdownMenuCheckboxItem
+                      key={opt.id}
+                      checked={segmentFilters.scoreBand === opt.id}
+                      onCheckedChange={(v) => {
+                        if (!v) return;
+                        setSegmentFilters((f) => ({ ...f, scoreBand: opt.id }));
+                      }}
+                      className="text-[11px]"
+                    >
+                      {opt.label}
+                    </DropdownMenuCheckboxItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel className="text-[9px] text-muted-foreground font-normal">
+                    Automação IA
+                  </DropdownMenuLabel>
+                  {(
+                    [
+                      { id: "all", label: "Todas", value: null },
+                      { id: "on", label: "IA ativa", value: true },
+                      { id: "off", label: "IA desligada", value: false },
+                    ] as const
+                  ).map((opt) => (
+                    <DropdownMenuCheckboxItem
+                      key={opt.id}
+                      checked={segmentFilters.aiEnabledOnly === opt.value}
+                      onCheckedChange={(v) => {
+                        if (!v) return;
+                        setSegmentFilters((f) => ({ ...f, aiEnabledOnly: opt.value }));
+                      }}
+                      className="text-[11px]"
+                    >
+                      {opt.label}
+                    </DropdownMenuCheckboxItem>
+                  ))}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuCheckboxItem
+                    checked={segmentFilters.unreadOnly}
+                    onCheckedChange={(v) =>
+                      setSegmentFilters((f) => ({ ...f, unreadOnly: Boolean(v) }))
+                    }
+                    className="text-[11px] font-semibold"
+                  >
+                    Apenas não lidas
+                  </DropdownMenuCheckboxItem>
+                  {availableSegmentTags.length > 0 && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuLabel className="text-[9px] text-muted-foreground font-normal">
+                        Tags (segmentação)
+                      </DropdownMenuLabel>
+                      {availableSegmentTags.map((tag) => (
+                        <DropdownMenuCheckboxItem
+                          key={tag}
+                          checked={segmentFilters.tags.includes(tag)}
+                          onCheckedChange={(v) => {
+                            setSegmentFilters((f) => ({
+                              ...f,
+                              tags: v
+                                ? [...f.tags, tag]
+                                : f.tags.filter((t) => t !== tag),
+                            }));
+                          }}
+                          className="text-[11px]"
+                        >
+                          {tag}
+                        </DropdownMenuCheckboxItem>
+                      ))}
+                    </>
+                  )}
+                  {availableSegmentTags.length === 0 && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <div className="px-2 py-1.5 text-[10px] text-muted-foreground">
+                        Nenhuma tag nos contatos. Adicione tags no painel do lead.
+                      </div>
+                    </>
+                  )}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    onClick={() => setSegmentFilters(EMPTY_SEGMENT_FILTERS)}
+                    className="text-[11px] font-semibold"
+                  >
+                    Limpar segmentação
+                  </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
               <button
@@ -988,20 +1660,37 @@ function InboxPage() {
             />
           </div>
 
-          {quickFilterActive && (
+          {quickFilterActive && quickFilterCategories && (
             <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-primary/25 bg-primary/5">
-              <TextSmall className="text-[10px] text-primary">
-                Filtro ativo:{" "}
-                {Array.from(effectiveVisibleCategories)
-                  .map((c) => getLeadCategoryLabel(c))
-                  .join(", ")}
+              <TextSmall className="text-[10px] text-primary min-w-0 truncate">
+                Categoria:{" "}
+                {quickFilterCategories.map((c) => getLeadCategoryLabel(c)).join(", ")}
+                {hiddenByCategoryFilter > 0
+                  ? ` · ${hiddenByCategoryFilter} oculta(s)`
+                  : ""}
               </TextSmall>
               <button
                 type="button"
                 onClick={() => setQuickFilterCategories(null)}
-                className="text-[10px] font-semibold text-primary hover:underline"
+                className="text-[10px] font-semibold text-primary hover:underline shrink-0"
               >
-                Mostrar todas
+                Limpar
+              </button>
+            </div>
+          )}
+
+          {segmentFilterOn && (
+            <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-blue-10/30 bg-blue-10/5">
+              <TextSmall className="text-[10px] text-blue-10 min-w-0 truncate">
+                Segmentação ativa
+                {hiddenBySegmentFilter > 0 ? ` · ${hiddenBySegmentFilter} oculta(s)` : ""}
+              </TextSmall>
+              <button
+                type="button"
+                onClick={() => setSegmentFilters(EMPTY_SEGMENT_FILTERS)}
+                className="text-[10px] font-semibold text-blue-10 hover:underline shrink-0"
+              >
+                Limpar
               </button>
             </div>
           )}
@@ -1010,36 +1699,22 @@ function InboxPage() {
             <TextMono className="text-[9px] opacity-40 px-1">
               {chats.filter((c) => !c.isGroup).length} contatos ·{" "}
               {chats.filter((c) => c.isGroup).length} grupos
-              {filtered.length !== chats.length ? ` · ${filtered.length} visíveis` : ""}
+              {filtered.length !== chats.length
+                ? ` · ${filtered.length} visíveis, ${chats.length - filtered.length} ocultas`
+                : ""}
             </TextMono>
           )}
 
-          {/* Instance filter pills */}
-          {realInstanceNames.length > 1 && (
-            <div className="flex gap-1.5 flex-wrap">
-              {realInstanceNames.map((instName, instIdx) => {
-                const isActive = instName === instance;
-                const alias = aliasMap[instName] ?? instName;
-                return (
-                  <button
-                    key={`${instName || "instance"}-${instIdx}`}
-                    onClick={() => {
-                      setActiveInstance(instName);
-                      setSelectedJid(null);
-                    }}
-                    className={cn(
-                      "px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold uppercase tracking-wider transition-all",
-                      isActive
-                        ? "bg-primary text-primary-foreground"
-                        : "bg-muted/50 text-muted-foreground hover:text-foreground hover:bg-white/5 border border-border/10",
-                    )}
-                  >
-                    {alias}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          <InstanceOrderPills
+            names={orderedInstanceNames}
+            activeName={instance}
+            aliasMap={aliasMap}
+            onSelect={(instName) => {
+              setActiveInstance(instName);
+              setSelectedJid(null);
+            }}
+            onReorder={handleInstanceReorder}
+          />
         </div>
 
         <ul className="flex-1 overflow-y-auto divide-y divide-border/10 scrollbar-hide">
@@ -1057,9 +1732,43 @@ function InboxPage() {
             </li>
           )}
           {!chatsQ.isLoading && filtered.length === 0 && (
-            <li className="p-8 text-center">
-              <MessageSquare className="size-6 mx-auto text-muted-foreground/40 mb-3" />
-              <TextSmall className="text-[11px]">Nenhuma conversa encontrada</TextSmall>
+            <li className="p-8 text-center space-y-3">
+              <MessageSquare className="size-6 mx-auto text-muted-foreground/40" />
+              {chats.length > 0 &&
+              (hiddenByCategoryFilter > 0 || hiddenBySegmentFilter > 0 || query.trim()) ? (
+                <>
+                  <TextSmall className="text-[11px] block">
+                    Nenhuma conversa com os filtros atuais.
+                    {hiddenByCategoryFilter + hiddenBySegmentFilter > 0
+                      ? ` (${hiddenByCategoryFilter + hiddenBySegmentFilter} oculta${
+                          hiddenByCategoryFilter + hiddenBySegmentFilter === 1 ? "" : "s"
+                        } pelo filtro)`
+                      : ""}
+                  </TextSmall>
+                  <div className="flex flex-col gap-1 items-center">
+                    {quickFilterActive && (
+                      <button
+                        type="button"
+                        onClick={() => setQuickFilterCategories(null)}
+                        className="text-[11px] font-semibold text-primary hover:underline"
+                      >
+                        Limpar filtro de categoria
+                      </button>
+                    )}
+                    {segmentFilterOn && (
+                      <button
+                        type="button"
+                        onClick={() => setSegmentFilters(EMPTY_SEGMENT_FILTERS)}
+                        className="text-[11px] font-semibold text-blue-10 hover:underline"
+                      >
+                        Limpar segmentação
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <TextSmall className="text-[11px]">Nenhuma conversa encontrada</TextSmall>
+              )}
             </li>
           )}
           {filtered.map((c) => {
@@ -1121,11 +1830,16 @@ function InboxPage() {
                         >
                           {displayName}
                         </span>
-                        {c.isGroup && (
-                          <span className="px-1.5 py-0.5 rounded border border-purple-10/40 bg-purple-10/10 text-purple-10 text-[8px] font-black uppercase tracking-wider shrink-0">
-                            Grupo
+                        <ConversationCategoryBadge category={chatFilterCategory(c)} />
+                        {(c.leadTags || []).slice(0, 2).map((tag) => (
+                          <span
+                            key={`${c.remoteJid}-tag-${tag}`}
+                            className="px-1.5 py-0.5 rounded border border-primary/20 bg-primary/5 text-primary text-[8px] font-bold uppercase tracking-wider shrink-0 max-w-[72px] truncate"
+                            title={tag}
+                          >
+                            {tag}
                           </span>
-                        )}
+                        ))}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         <TextMono className="text-[9px] px-1.5 py-0.5 rounded border border-border/10 bg-white/[0.02]">
@@ -1141,9 +1855,20 @@ function InboxPage() {
                         {lastMessageDisplay}
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {c.leadStatus === "novo" && !c.isGroup && (
-                          <span className="px-1.5 py-0.5 rounded-full border border-blue-10/40 bg-blue-10/10 text-blue-10 text-[8px] font-black uppercase tracking-wider">
-                            Novo
+                        {!c.isGroup && c.leadStatus && (
+                          <span
+                            className={cn(
+                              "px-1.5 py-0.5 rounded-full border text-[8px] font-black uppercase tracking-wider shrink-0",
+                              c.leadStatus === "qualificado"
+                                ? "border-green-4/40 bg-green-4/10 text-green-4"
+                                : c.leadStatus === "negociacao"
+                                  ? "border-yellow-9/40 bg-yellow-9/10 text-yellow-9"
+                                  : c.leadStatus === "perdido"
+                                    ? "border-red-5/40 bg-red-5/10 text-red-5"
+                                    : "border-blue-10/40 bg-blue-10/10 text-blue-10",
+                            )}
+                          >
+                            {STATUS_LABELS[c.leadStatus]}
                           </span>
                         )}
                         {!!c.unreadCount && c.unreadCount > 0 && (
@@ -1171,10 +1896,19 @@ function InboxPage() {
                 chat={selected}
                 onToggleInsights={() => setShowInsights(!showInsights)}
                 onChatChange={(jid) => setSelectedJid(jid)}
+                onSwitchInstance={(instName) => {
+                  setActiveInstance(instName);
+                  setSelectedJid(selected.remoteJid);
+                }}
               />
             </div>
             {showInsights && (
-              <ContactDetailsPanel jid={selected.remoteJid} instance={instance} chat={selected} />
+              <ContactDetailsPanel
+                jid={selected.remoteJid}
+                instance={instance}
+                chat={selected}
+                onCategoryChange={ensureCategoryVisibleInFilter}
+              />
             )}
           </div>
         ) : (
@@ -1207,10 +1941,12 @@ function ContactDetailsPanel({
   jid,
   instance,
   chat,
+  onCategoryChange,
 }: {
   jid: string;
   instance?: string;
   chat: Chat;
+  onCategoryChange?: (category: string) => void;
 }) {
   const getContactFn = useServerFn(getContact);
   const ensureContactFn = useServerFn(ensureContact);
@@ -1402,7 +2138,9 @@ function ContactDetailsPanel({
 
   const handleCategoryChange = (category: string) => {
     if (isUpdating) return;
-    persistMetadata({ ...metadataDraft, lead_category: normalizeLeadCategory(category) });
+    const normalized = normalizeLeadCategory(category);
+    persistMetadata({ ...metadataDraft, lead_category: normalized });
+    onCategoryChange?.(normalized);
   };
 
   const handleSaveName = () => {
@@ -1582,9 +2320,10 @@ function ContactDetailsPanel({
           <div className="flex items-center gap-2 justify-center mt-4">
             {/* For groups: show fixed GROUP badge instead of status */}
             {isGroup ? (
-              <span className="px-3 py-1 text-[10px] font-black uppercase tracking-widest rounded-full border border-purple-10/40 bg-purple-10/10 text-purple-10">
-                Grupo
-              </span>
+              <ConversationCategoryBadge
+                category="group"
+                className="px-3 py-1 text-[10px] rounded-full"
+              />
             ) : (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -2133,6 +2872,21 @@ function LinkPreview({ msg }: { msg: any }) {
   );
 }
 
+function isStickerMessage(msg: any, type: string): boolean {
+  const t = type.toLowerCase();
+  return t.includes("sticker") || !!msg.raw_message?.message?.stickerMessage;
+}
+
+function mediaDataUrl(media: { base64: string; mimetype?: string }, isSticker: boolean): string {
+  let mimetype = media.mimetype || "application/octet-stream";
+  if (isSticker) {
+    if (!mimetype || mimetype === "application/octet-stream" || !mimetype.startsWith("image/")) {
+      mimetype = "image/webp";
+    }
+  }
+  return `data:${mimetype};base64,${media.base64}`;
+}
+
 function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
   const getMediaFn = useServerFn(getMediaData);
   const [data, setData] = useState<{ base64: string; mimetype: string } | null>(null);
@@ -2140,6 +2894,7 @@ function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
   const [error, setError] = useState<string | null>(null);
 
   const type = msg.type?.toLowerCase() || "";
+  const isSticker = isStickerMessage(msg, type);
 
   // Check if base64 is already present in raw_message (from webhookBase64=true)
   // Evolution API can put base64 in multiple locations:
@@ -2165,7 +2920,13 @@ function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
         data: { instanceName: instance, message: msg.raw_message },
       });
       if (result?.base64) {
-        setData(result);
+        const base64 = typeof result.base64 === "string" ? result.base64 : result.base64?.data;
+        const mimetype =
+          result.mimetype ||
+          result.base64?.mimetype ||
+          (isSticker ? "image/webp" : "application/octet-stream");
+        if (base64) setData({ base64, mimetype });
+        else setError("Mídia não disponível");
       } else {
         setError("Mídia não disponível");
       }
@@ -2174,6 +2935,14 @@ function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
     }
     setIsLoading(false);
   };
+
+  // Stickers: fetch and render inline (webp) without a download button
+  useEffect(() => {
+    if (!isSticker || hasInlineBase64 || data || isLoading || error) return;
+    if (!msg.raw_message?.message) return;
+    void handleDownload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSticker, msg.id, hasInlineBase64]);
 
   // Use inline base64 if present (from webhook with webhookBase64=true)
   const mediaData = hasInlineBase64
@@ -2226,7 +2995,11 @@ function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
   if (error) {
     return (
       <button
-        onClick={handleDownload}
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          handleDownload();
+        }}
         className="flex items-center gap-2 p-3 bg-black/5 rounded-lg border border-border/10 hover:bg-black/10 transition-colors mt-1 w-full"
       >
         <div className="size-8 rounded bg-red-5/20 text-red-5 grid place-items-center">
@@ -2237,6 +3010,15 @@ function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
           <span className="text-[10px] opacity-60">Clique para tentar novamente</span>
         </div>
       </button>
+    );
+  }
+
+  // Sticker waiting for auto-fetch (no manual download step)
+  if (needsDownload && isSticker) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-3 px-2 min-w-[120px] min-h-[120px]">
+        <Loader2 className="size-5 animate-spin text-muted-foreground" />
+      </div>
     );
   }
 
@@ -2255,7 +3037,11 @@ function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
               : "Mídia";
     return (
       <button
-        onClick={handleDownload}
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          handleDownload();
+        }}
         className="flex items-center gap-2 p-3 bg-black/5 rounded-lg border border-border/10 hover:bg-black/10 transition-colors mt-1 w-full"
       >
         <div className="size-8 rounded bg-primary/20 text-primary grid place-items-center">
@@ -2271,10 +3057,21 @@ function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
 
   // Data loaded (or inline base64) - show media
   if (mediaData?.base64) {
-    const src = `data:${mediaData.mimetype};base64,${mediaData.base64}`;
+    const src = mediaDataUrl(mediaData, isSticker);
 
     if (type.includes("audio")) {
       return <audio controls src={src} className="max-w-[240px] h-10 outline-none mt-1" />;
+    }
+
+    if (isSticker) {
+      return (
+        <img
+          src={src}
+          alt="Figurinha"
+          className="max-w-[180px] max-h-[180px] mt-1 object-contain select-none"
+          draggable={false}
+        />
+      );
     }
 
     if (type.includes("image")) {
@@ -2331,7 +3128,11 @@ function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
 
   return (
     <button
-      onClick={handleDownload}
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        handleDownload();
+      }}
       disabled={isLoading}
       className="flex items-center gap-2 p-3 bg-black/5 rounded-lg border border-border/10 hover:bg-black/10 transition-colors mt-1 w-full"
     >
@@ -2354,13 +3155,16 @@ function ChatPane({
   chat,
   onToggleInsights,
   onChatChange,
+  onSwitchInstance,
 }: {
   instance: string;
   chat: Chat;
   onToggleInsights: () => void;
   onChatChange?: (jid: string) => void;
+  onSwitchInstance?: (instanceName: string) => void;
 }) {
   const findMessagesFn = useServerFn(findMessagesEvo);
+  const findContactProfileFn = useServerFn(findContactProfile);
   const markReadFn = useServerFn(markMessageAsRead);
   const getPromptsFn = useServerFn(getPrompts);
   const getContactFn = useServerFn(getContact);
@@ -2371,13 +3175,11 @@ function ChatPane({
   const [promptMode, setPromptMode] = useState<"default" | "saved" | "custom">("default");
   const [selectedPromptId, setSelectedPromptId] = useState("");
   const [customPrompt, setCustomPrompt] = useState("");
-  const [contextMenuMsg, setContextMenuMsg] = useState<string | null>(null);
   const [replyTarget, setReplyTarget] = useState<any | null>(null);
   const [starredMsgIds, setStarredMsgIds] = useState<Set<string>>(new Set());
   const sendReactionFn = useServerFn(sendReaction);
   const deleteMsgFn = useServerFn(deleteMessage);
   const getLidLabelsFn = useServerFn(getLidLabels);
-  const menuRef = useRef<HTMLDivElement>(null);
 
   const lidLabelsQ = useQuery({
     queryKey: ["lid-labels", instance],
@@ -2387,26 +3189,46 @@ function ChatPane({
   });
   const lidLabels = (lidLabelsQ.data ?? {}) as Record<string, string>;
 
-  useEffect(() => {
-    if (!contextMenuMsg) return;
-    const handler = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setContextMenuMsg(null);
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [contextMenuMsg]);
+  const profileQ = useQuery({
+    queryKey: ["evo", "contact-profile", instance, chat.remoteJid],
+    queryFn: () =>
+      findContactProfileFn({
+        data: { instanceName: instance, remoteJid: chat.remoteJid },
+      }),
+    enabled:
+      !!instance &&
+      !!chat.remoteJid &&
+      !chat.isGroup &&
+      isPlaceholderContactName(chat.pushName, chat.remoteJid),
+    staleTime: 60000,
+  });
+
+  const profileCanonical =
+    profileQ.data?.jid && !isLidJid(profileQ.data.jid) ? profileQ.data.jid : undefined;
+  const msgQuery = resolveChatMessageQuery(chat, profileCanonical);
 
   const messagesQ = useQuery({
-    queryKey: ["evo", "messages", instance, chat.remoteJid],
+    queryKey: [
+      "evo",
+      "messages",
+      instance,
+      msgQuery.remoteJid,
+      msgQuery.remoteJidAlt ?? "",
+      chat.lastMessage?.key?.id ?? "",
+    ],
     queryFn: async () => {
       const data = await findMessagesFn({
-        data: { instanceName: instance, remoteJid: chat.remoteJid, limit: 80 },
+        data: {
+          instanceName: instance,
+          remoteJid: msgQuery.remoteJid,
+          remoteJidAlt: msgQuery.remoteJidAlt,
+          lastMessageKey: msgQuery.lastMessageKey,
+          limit: 80,
+        },
       });
       return (Array.isArray(data) ? data : []) as any[];
     },
-    enabled: !!instance && !!chat.remoteJid,
+    enabled: !!instance && !!msgQuery.remoteJid,
     staleTime: 5000,
     refetchInterval: 3000,
     refetchOnWindowFocus: false,
@@ -2424,7 +3246,18 @@ function ChatPane({
     staleTime: 10000,
   });
 
-  const messages = messagesQ.data ?? [];
+  const fetchedMessages = messagesQ.data ?? [];
+  const previewRow = previewMessageRowFromChat(chat);
+  const messages =
+    fetchedMessages.length > 0
+      ? fetchedMessages
+      : previewRow
+        ? [previewRow]
+        : [];
+  const historyPartial = fetchedMessages.length === 0 && !!previewRow;
+  const wrongInstance =
+    !!chat.sourceInstanceId && chat.sourceInstanceId !== instance;
+
   const contactPromptId = (contactQ.data as any)?.prompt_id as string | undefined;
   const hasSavedPrompts = (promptsQ.data?.length ?? 0) > 0;
 
@@ -2486,15 +3319,40 @@ function ChatPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chat.remoteJid, messages.length]);
 
-  const phone = jidToPhone(chat.remoteJid);
+  const phone = jidToPhone(msgQuery.remoteJid || chat.remoteJid);
+  const profileName = profileQ.data?.pushName?.trim();
   // For groups: use groupName (stable), for individuals: use pushName
   const name = chat.isGroup
     ? chat.groupName || chat.pushName || "Grupo"
-    : chat.pushName || formatPhone(chat.remoteJid);
+    : profileName || chat.pushName || formatPhone(chat.remoteJid);
 
   return (
-    <>
-      <div className="px-6 py-3 border-b border-border/10 flex items-center justify-between bg-void/80 backdrop-blur-xl sticky top-0 z-20">
+    <div className="flex flex-col flex-1 min-h-0">
+      {wrongInstance && (
+        <div className="px-4 py-2 bg-orange-10/10 border-b border-orange-10/30 flex items-center justify-between gap-2 shrink-0">
+          <TextSmall className="text-[10px] text-orange-10">
+            Este contato pertence à instância <strong>{chat.sourceInstanceId}</strong>, não à{" "}
+            {instance}.
+          </TextSmall>
+          <button
+            type="button"
+            className="text-[10px] font-bold text-orange-10 hover:underline shrink-0"
+            onClick={() => onSwitchInstance?.(chat.sourceInstanceId!)}
+          >
+            Trocar instância
+          </button>
+        </div>
+      )}
+      {historyPartial && (
+        <div className="px-4 py-2 bg-blue-10/10 border-b border-blue-10/20 shrink-0">
+          <TextSmall className="text-[10px] text-blue-10">
+            Histórico completo indisponível na API — exibindo só a última mensagem da lista. JID
+            consultado: {msgQuery.remoteJid}
+            {msgQuery.remoteJidAlt ? ` (+ ${msgQuery.remoteJidAlt})` : ""}
+          </TextSmall>
+        </div>
+      )}
+      <div className="px-6 py-3 border-b border-border/10 flex items-center justify-between bg-void/80 backdrop-blur-xl sticky top-0 z-20 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
           {chat.profilePicUrl ? (
             <img
@@ -2523,9 +3381,21 @@ function ChatPane({
             <span className="text-[14px] font-bold tracking-tight truncate leading-none text-foreground">
               {name}
             </span>
-            {chat.isGroup && (
-              <span className="px-1.5 py-0.5 rounded border border-purple-10/40 bg-purple-10/10 text-purple-10 text-[8px] font-black uppercase tracking-wider shrink-0">
-                Grupo
+            <ConversationCategoryBadge category={chatFilterCategory(chat)} />
+            {!chat.isGroup && chat.leadStatus && chat.leadStatus !== "novo" && (
+              <span
+                className={cn(
+                  "px-1.5 py-0.5 rounded-full border text-[8px] font-black uppercase tracking-wider shrink-0",
+                  chat.leadStatus === "qualificado"
+                    ? "border-green-4/40 bg-green-4/10 text-green-4"
+                    : chat.leadStatus === "negociacao"
+                      ? "border-yellow-9/40 bg-yellow-9/10 text-yellow-9"
+                      : chat.leadStatus === "perdido"
+                        ? "border-red-5/40 bg-red-5/10 text-red-5"
+                        : "border-blue-10/40 bg-blue-10/10 text-blue-10",
+                )}
+              >
+                {STATUS_LABELS[chat.leadStatus]}
               </span>
             )}
           </div>
@@ -2743,7 +3613,6 @@ function ChatPane({
             }
 
             const time = formatTime(new Date(m.timestamp));
-            const isMenuOpen = contextMenuMsg === m.id;
             const origKey = m.raw_message?.key;
             const msgKey: any = origKey || { id: m.id, remoteJid: chat.remoteJid, fromMe: isMe };
             if (!origKey && m.participant_jid) msgKey.participant = m.participant_jid;
@@ -2762,132 +3631,14 @@ function ChatPane({
               >
                 <div className={cn("flex flex-col max-w-[80%]", isMe ? "items-end" : "items-start")}>
                   <div className="relative">
-                    {isMenuOpen && (
-                      <div
-                        ref={menuRef}
-                        data-msg-context
-                        className={cn(
-                          "absolute -top-14 flex flex-col gap-1 px-2 py-2 rounded-xl bg-background border border-border/20 shadow-xl z-20 min-w-[200px]",
-                          isMe ? "right-0" : "left-0",
-                        )}
-                      >
-                        <div className="flex items-center gap-0.5 px-1 pb-1.5 justify-center">
-                          {REACTIONS.map((emoji) => (
-                            <button
-                              key={emoji}
-                              type="button"
-                              className="text-lg hover:scale-125 transition-transform active:scale-90 px-1"
-                              onClick={() => {
-                                sendReactionFn({
-                                  data: {
-                                    instanceName: instance,
-                                    key: msgKey,
-                                    reaction: emoji,
-                                  },
-                                });
-                                setContextMenuMsg(null);
-                              }}
-                            >
-                              {emoji}
-                            </button>
-                          ))}
-                        </div>
-                        <div className="h-px bg-border/20 mx-1" />
-                        <button
-                          type="button"
-                          className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
-                          onClick={() => {
-                            setReplyTarget(m);
-                            setContextMenuMsg(null);
-                          }}
-                        >
-                          <MessageSquare className="size-3.5" strokeWidth={1.8} />
-                          Responder
-                        </button>
-                        {chat.isGroup && !isMe && senderJid && (
-                          <button
-                            type="button"
-                            className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
-                            onClick={() => {
-                              const phone = senderJid.split("@")[0];
-                              onChatChange?.(phoneToJid(phone));
-                              setContextMenuMsg(null);
-                            }}
-                          >
-                            <Users2 className="size-3.5" strokeWidth={1.8} />
-                            Mensagem privada
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
-                          onClick={() => {
-                            navigator.clipboard.writeText(text);
-                            setContextMenuMsg(null);
-                          }}
-                        >
-                          <FileText className="size-3.5" strokeWidth={1.8} />
-                          Copiar texto
-                        </button>
-                        {isMedia && (
-                          <button
-                            type="button"
-                            className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
-                            onClick={() => {
-                              toast.info("Clique na mídia para fazer download");
-                              setContextMenuMsg(null);
-                            }}
-                          >
-                            <Download className="size-3.5" strokeWidth={1.8} />
-                            Download
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={cn(
-                            "flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left",
-                            isStarred && "text-amber-500",
-                          )}
-                          onClick={() => {
-                            setStarredMsgIds((prev) => {
-                              const next = new Set(prev);
-                              if (next.has(m.id)) next.delete(m.id);
-                              else next.add(m.id);
-                              return next;
-                            });
-                            setContextMenuMsg(null);
-                          }}
-                        >
-                          <Star className={cn("size-3.5", isStarred && "fill-amber-500")} strokeWidth={1.8} />
-                          {isStarred ? "Desfavoritar" : "Favoritar"}
-                        </button>
-                        <div className="h-px bg-border/20 mx-1" />
-                        {isMe && (
-                          <button
-                            type="button"
-                            className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-destructive/10 transition-colors text-left text-destructive"
-                            onClick={() => {
-                              deleteMsgFn({
-                                data: { instanceName: instance, key: msgKey },
-                              });
-                              setContextMenuMsg(null);
-                            }}
-                          >
-                            <Trash2 className="size-3.5" strokeWidth={1.8} />
-                            Apagar
-                          </button>
-                        )}
-                      </div>
-                    )}
                     <div
                       className={cn(
-                        "px-4 py-2.5 rounded-[18px] text-[14px] leading-snug shadow-sm overflow-hidden cursor-pointer select-none",
+                        "px-4 py-2.5 rounded-[18px] text-[14px] leading-snug shadow-sm overflow-hidden",
                         isMe
                           ? "bg-primary text-primary-foreground rounded-tr-none font-medium"
                           : "bg-muted border border-border/10 text-foreground rounded-tl-none",
                         isStarred && "ring-1 ring-amber-400/40",
                       )}
-                      onClick={() => setContextMenuMsg(isMenuOpen ? null : m.id)}
                     >
                       {chat.isGroup && !isMe && (m.sender_name || m.participant_jid) && (
                         <div className="text-[11px] font-semibold text-primary/80 mb-0.5 truncate">
@@ -2932,7 +3683,7 @@ function ChatPane({
                   </div>
                   <div
                     className={cn(
-                      "flex items-center gap-1.5 mt-2 px-1 opacity-50",
+                      "flex items-center gap-1 mt-2 px-1 opacity-50",
                       isMe ? "flex-row" : "flex-row-reverse",
                     )}
                   >
@@ -2940,34 +3691,207 @@ function ChatPane({
                       {time}
                     </TextMono>
                     {isMe && <CheckCheck className="size-2.5 text-primary" strokeWidth={3} />}
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          className="size-6 rounded-md grid place-items-center text-muted-foreground/70 hover:text-foreground hover:bg-accent/80 transition-colors shrink-0"
+                          aria-label="Ações da mensagem"
+                        >
+                          <MoreHorizontal className="size-3.5" />
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        side="top"
+                        align={isMe ? "end" : "start"}
+                        collisionPadding={12}
+                        className="w-auto min-w-[200px] p-2 rounded-xl bg-popover text-popover-foreground border border-border/20 shadow-xl"
+                      >
+                        <div className="flex items-center gap-0.5 px-1 pb-1.5 justify-center">
+                          {REACTIONS.map((emoji) => (
+                            <button
+                              key={emoji}
+                              type="button"
+                              className="text-lg hover:scale-125 transition-transform active:scale-90 px-1"
+                              onClick={() => {
+                                sendReactionFn({
+                                  data: {
+                                    instanceName: instance,
+                                    key: msgKey,
+                                    reaction: emoji,
+                                  },
+                                });
+                              }}
+                            >
+                              {emoji}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="h-px bg-border/20 mx-1 mb-1" />
+                        <button
+                          type="button"
+                          className="w-full flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
+                          onClick={() => setReplyTarget(m)}
+                        >
+                          <MessageSquare className="size-3.5" strokeWidth={1.8} />
+                          Responder
+                        </button>
+                        {chat.isGroup && !isMe && senderJid && (
+                          <button
+                            type="button"
+                            className="w-full flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
+                            onClick={() => {
+                              const phone = senderJid.split("@")[0];
+                              onChatChange?.(phoneToJid(phone));
+                            }}
+                          >
+                            <Users2 className="size-3.5" strokeWidth={1.8} />
+                            Mensagem privada
+                          </button>
+                        )}
+                        {text && (
+                          <button
+                            type="button"
+                            className="w-full flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
+                            onClick={() => navigator.clipboard.writeText(text)}
+                          >
+                            <FileText className="size-3.5" strokeWidth={1.8} />
+                            Copiar texto
+                          </button>
+                        )}
+                        {isMedia && (
+                          <button
+                            type="button"
+                            className="w-full flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
+                            onClick={() => toast.info("Use o botão na mídia para baixar")}
+                          >
+                            <Download className="size-3.5" strokeWidth={1.8} />
+                            Download
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={cn(
+                            "w-full flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left",
+                            isStarred && "text-amber-500",
+                          )}
+                          onClick={() => {
+                            setStarredMsgIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(m.id)) next.delete(m.id);
+                              else next.add(m.id);
+                              return next;
+                            });
+                          }}
+                        >
+                          <Star
+                            className={cn("size-3.5", isStarred && "fill-amber-500")}
+                            strokeWidth={1.8}
+                          />
+                          {isStarred ? "Desfavoritar" : "Favoritar"}
+                        </button>
+                        {isMe && (
+                          <>
+                            <div className="h-px bg-border/20 mx-1 my-1" />
+                            <button
+                              type="button"
+                              className="w-full flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-destructive/10 transition-colors text-left text-destructive"
+                              onClick={() => {
+                                deleteMsgFn({
+                                  data: { instanceName: instance, key: msgKey },
+                                });
+                              }}
+                            >
+                              <Trash2 className="size-3.5" strokeWidth={1.8} />
+                              Apagar
+                            </button>
+                          </>
+                        )}
+                      </PopoverContent>
+                    </Popover>
                   </div>
                 </div>
               </div>
             );
           });
         })()}
-        {!messagesQ.isLoading && messages.length === 0 && (
-          <div className="text-center py-12 opacity-50">
-            <TextSmall className="text-[11px]">Nenhuma mensagem ainda</TextSmall>
+        {!messagesQ.isLoading && fetchedMessages.length === 0 && !previewRow && (
+          <div className="text-center py-12 px-6 space-y-2 opacity-70">
+            <TextSmall className="text-[11px] block">
+              Nenhuma mensagem encontrada (Evolution nem banco local).
+            </TextSmall>
+            <TextSmall className="text-[10px] text-muted-foreground block">
+              Com mensagens temporárias (ex.: apagar após 90 dias), a Evolution costuma não
+              devolver histórico — o Leadflow guarda o que chega pelo webhook. Novas mensagens só
+              aparecem aqui se o webhook estiver apontando para este ambiente.
+            </TextSmall>
+            <TextMono className="text-[10px] text-muted-foreground block break-all">
+              JID: {msgQuery.remoteJid}
+              {msgQuery.remoteJidAlt ? ` · alt: ${msgQuery.remoteJidAlt}` : ""}
+            </TextMono>
+            <TextSmall className="text-[10px] text-muted-foreground block">
+              Confira se a instância ativa ({instance}) é a que recebe as mensagens no WhatsApp.
+              {chat.sourceInstanceId && chat.sourceInstanceId !== instance
+                ? ` No banco, este contato está em ${chat.sourceInstanceId}.`
+                : ""}
+            </TextSmall>
           </div>
         )}
       </div>
 
       <ChatComposer
         instance={instance}
-        jid={chat.remoteJid}
+        jid={msgQuery.remoteJid}
         onSent={() => {
-          qc.invalidateQueries({ queryKey: ["evo", "messages", instance, chat.remoteJid] });
+          qc.invalidateQueries({
+            queryKey: ["evo", "messages", instance, msgQuery.remoteJid, chat.remoteJidAlt ?? ""],
+          });
           qc.invalidateQueries({ queryKey: ["evo", "chats", instance] });
         }}
         replyTarget={replyTarget}
         onClearReply={() => setReplyTarget(null)}
       />
-    </>
+    </div>
   );
 }
 
 /* ======================== Interactive Message Dialogs ======================== */
+
+type ListRowDraft = { title: string; description: string; rowId: string };
+type ListSectionDraft = { title: string; rows: ListRowDraft[] };
+
+type ButtonDraft =
+  | { type: "reply"; displayText: string; id: string }
+  | { type: "url"; displayText: string; url: string }
+  | { type: "call"; displayText: string; phoneNumber: string }
+  | {
+      type: "pix";
+      displayText: string;
+      name: string;
+      keyType: "random" | "cpf" | "cnpj" | "email" | "phone";
+      key: string;
+    };
+
+type CatalogCardDraft = {
+  body: string;
+  footer: string;
+  imageUrl: string;
+  linkUrl: string;
+  buttonLabel: string;
+};
+
+const DEFAULT_LIST_SECTIONS: ListSectionDraft[] = [
+  {
+    title: "Opções",
+    rows: [{ title: "", description: "", rowId: "" }],
+  },
+];
+
+const DEFAULT_BUTTONS: ButtonDraft[] = [{ type: "reply", displayText: "", id: "" }];
+
+const DEFAULT_CATALOG_CARDS: CatalogCardDraft[] = [
+  { body: "", footer: "", imageUrl: "", linkUrl: "", buttonLabel: "Ver detalhes" },
+];
 
 function MediaDialog({
   open,
@@ -2982,42 +3906,140 @@ function MediaDialog({
   jid: string;
   onSent: () => void;
 }) {
+  const [mode, setMode] = useState<"file" | "url">("file");
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
   const [imageUrl, setImageUrl] = useState("");
   const [caption, setCaption] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
   const sendMediaFn = useServerFn(sendMedia);
-  const mut = useMutation({
-    mutationFn: () =>
-      sendMediaFn({
-        data: {
-          instanceName: instance,
-          number: jidToPhone(jid),
-          mediatype: "image",
-          mimetype: "image/jpeg",
-          media: imageUrl,
-          caption: caption || undefined,
-        },
-      }),
-    onSuccess: () => {
-      toast.success("Imagem enviada");
+
+  useEffect(() => {
+    if (!open) {
+      setMode("file");
+      setFile(null);
+      setPreview(null);
       setImageUrl("");
       setCaption("");
+    }
+  }, [open]);
+
+  const mut = useMutation({
+    mutationFn: async () => {
+      let media: string;
+      let mimetype: string;
+      let mediatype: "image" | "video" | "document" | "gif" = "image";
+      let fileName: string | undefined;
+
+      if (mode === "file") {
+        if (!file) throw new Error("Selecione um arquivo");
+        if (file.size > 16 * 1024 * 1024) throw new Error("Arquivo muito grande (máx. 16 MB)");
+        const payload = await readImageFileAsPayload(file);
+        media = payload.media;
+        mimetype = payload.mimetype;
+        mediatype = payload.mediatype;
+        fileName = file.name;
+      } else {
+        if (!imageUrl.trim()) throw new Error("Informe a URL da imagem");
+        media = imageUrl.trim();
+        mimetype = "image/jpeg";
+      }
+
+      return sendMediaFn({
+        data: {
+          instanceName: instance,
+          number: messageNumberFromJid(jid),
+          mediatype,
+          mimetype,
+          media,
+          caption: caption.trim() || undefined,
+          fileName,
+        },
+      });
+    },
+    onSuccess: () => {
+      toast.success("Mídia enviada");
       onOpenChange(false);
       onSent();
     },
     onError: (e) => toast.error((e as Error).message),
   });
+
+  const canSend = mode === "file" ? !!file : !!imageUrl.trim();
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>Enviar imagem</DialogTitle>
+          <DialogTitle>Enviar imagem ou arquivo</DialogTitle>
+          <DialogDescription>Anexe do computador ou use uma URL pública.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
-          <Input
-            placeholder="URL da imagem..."
-            value={imageUrl}
-            onChange={(e) => setImageUrl(e.target.value)}
-          />
+          <div className="flex gap-1 p-1 rounded-lg bg-muted border border-border/10">
+            <button
+              type="button"
+              className={cn(
+                "flex-1 text-[12px] py-1.5 rounded-md transition-colors",
+                mode === "file" ? "bg-background shadow-sm" : "text-muted-foreground",
+              )}
+              onClick={() => setMode("file")}
+            >
+              Anexar arquivo
+            </button>
+            <button
+              type="button"
+              className={cn(
+                "flex-1 text-[12px] py-1.5 rounded-md transition-colors",
+                mode === "url" ? "bg-background shadow-sm" : "text-muted-foreground",
+              )}
+              onClick={() => setMode("url")}
+            >
+              URL
+            </button>
+          </div>
+
+          {mode === "file" ? (
+            <div className="space-y-2">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/*,video/*,.pdf,.doc,.docx"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (!f) return;
+                  setFile(f);
+                  if (f.type.startsWith("image/")) {
+                    const url = URL.createObjectURL(f);
+                    setPreview(url);
+                  } else {
+                    setPreview(null);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                className="w-full flex flex-col items-center gap-2 p-6 rounded-xl border border-dashed border-border/30 hover:border-primary/40 hover:bg-accent/30 transition-colors"
+              >
+                {preview ? (
+                  <img src={preview} alt="" className="max-h-40 rounded-lg object-contain" />
+                ) : (
+                  <Image className="size-8 text-muted-foreground/50" />
+                )}
+                <span className="text-[12px] text-muted-foreground">
+                  {file ? file.name : "Clique para escolher imagem, vídeo ou documento"}
+                </span>
+              </button>
+            </div>
+          ) : (
+            <Input
+              placeholder="https://..."
+              value={imageUrl}
+              onChange={(e) => setImageUrl(e.target.value)}
+            />
+          )}
+
           <Input
             placeholder="Legenda (opcional)"
             value={caption}
@@ -3028,7 +4050,7 @@ function MediaDialog({
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Cancelar
           </Button>
-          <Button onClick={() => mut.mutate()} disabled={!imageUrl || mut.isPending}>
+          <Button onClick={() => mut.mutate()} disabled={!canSend || mut.isPending}>
             {mut.isPending ? <Loader2 className="size-4 animate-spin" /> : "Enviar"}
           </Button>
         </DialogFooter>
@@ -3054,22 +4076,45 @@ function ListDialog({
   const [desc, setDesc] = useState("Escolha uma opção");
   const [btnText, setBtnText] = useState("Ver opções");
   const [footerText, setFooterText] = useState("");
-  const [sectionsRaw, setSectionsRaw] = useState(
-    '[{"title":"Seção","rows":[{"title":"Item","description":"Descrição","rowId":"item1"}]}]',
-  );
+  const [sections, setSections] = useState<ListSectionDraft[]>(DEFAULT_LIST_SECTIONS);
   const sendListFn = useServerFn(sendList);
+
+  useEffect(() => {
+    if (!open) {
+      setTitle("Cardápio");
+      setDesc("Escolha uma opção");
+      setBtnText("Ver opções");
+      setFooterText("");
+      setSections(DEFAULT_LIST_SECTIONS.map((s) => ({ ...s, rows: [...s.rows] })));
+    }
+  }, [open]);
+
   const mut = useMutation({
     mutationFn: () => {
-      const sections = JSON.parse(sectionsRaw);
+      const built = sections
+        .map((sec, si) => ({
+          title: sec.title.trim() || `Seção ${si + 1}`,
+          rows: sec.rows
+            .filter((r) => r.title.trim())
+            .map((r, ri) => ({
+              title: r.title.trim(),
+              description: r.description.trim() || undefined,
+              rowId: r.rowId.trim() || slugRowId(r.title, `item_${si + 1}_${ri + 1}`),
+            })),
+        }))
+        .filter((s) => s.rows.length > 0);
+
+      if (built.length === 0) throw new Error("Adicione pelo menos um item na lista");
+
       return sendListFn({
         data: {
           instanceName: instance,
-          number: jidToPhone(jid),
-          title,
-          description: desc,
-          buttonText: btnText,
-          footerText: footerText || undefined,
-          sections,
+          number: messageNumberFromJid(jid),
+          title: title.trim(),
+          description: desc.trim(),
+          buttonText: btnText.trim(),
+          footerText: footerText.trim() || undefined,
+          sections: built,
         },
       });
     },
@@ -3080,42 +4125,151 @@ function ListDialog({
     },
     onError: (e) => toast.error((e as Error).message),
   });
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Enviar lista interativa</DialogTitle>
+          <DialogDescription>Monte seções e itens — o JSON é gerado automaticamente.</DialogDescription>
         </DialogHeader>
-        <div className="space-y-3 max-h-[60vh] overflow-y-auto">
+        <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
           <Input placeholder="Título" value={title} onChange={(e) => setTitle(e.target.value)} />
           <Input placeholder="Descrição" value={desc} onChange={(e) => setDesc(e.target.value)} />
-          <Input
-            placeholder="Texto do botão"
-            value={btnText}
-            onChange={(e) => setBtnText(e.target.value)}
-          />
-          <Input
-            placeholder="Rodapé (opcional)"
-            value={footerText}
-            onChange={(e) => setFooterText(e.target.value)}
-          />
-          <div>
-            <label className="text-[11px] text-muted-foreground mb-1 block">
-              Seções (JSON)
-            </label>
-            <textarea
-              value={sectionsRaw}
-              onChange={(e) => setSectionsRaw(e.target.value)}
-              rows={6}
-              className="w-full bg-muted border border-border/10 rounded-lg px-3 py-2 text-[12px] font-mono"
+          <div className="grid grid-cols-2 gap-2">
+            <Input
+              placeholder="Texto do botão"
+              value={btnText}
+              onChange={(e) => setBtnText(e.target.value)}
+            />
+            <Input
+              placeholder="Rodapé (opcional)"
+              value={footerText}
+              onChange={(e) => setFooterText(e.target.value)}
             />
           </div>
+
+          {sections.map((sec, si) => (
+            <div
+              key={si}
+              className="rounded-xl border border-border/15 p-3 space-y-2 bg-muted/30"
+            >
+              <div className="flex items-center gap-2">
+                <Input
+                  placeholder={`Nome da seção ${si + 1}`}
+                  value={sec.title}
+                  onChange={(e) => {
+                    const next = [...sections];
+                    next[si] = { ...sec, title: e.target.value };
+                    setSections(next);
+                  }}
+                  className="flex-1"
+                />
+                {sections.length > 1 && (
+                  <button
+                    type="button"
+                    className="size-8 shrink-0 grid place-items-center rounded-lg hover:bg-destructive/10 text-destructive"
+                    onClick={() => setSections(sections.filter((_, i) => i !== si))}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                )}
+              </div>
+
+              {sec.rows.map((row, ri) => (
+                <div key={ri} className="grid gap-1.5 pl-2 border-l-2 border-primary/20">
+                  <Input
+                    placeholder="Nome do item"
+                    value={row.title}
+                    onChange={(e) => {
+                      const next = [...sections];
+                      const rows = [...sec.rows];
+                      rows[ri] = { ...row, title: e.target.value };
+                      next[si] = { ...sec, rows };
+                      setSections(next);
+                    }}
+                  />
+                  <Input
+                    placeholder="Descrição (opcional)"
+                    value={row.description}
+                    onChange={(e) => {
+                      const next = [...sections];
+                      const rows = [...sec.rows];
+                      rows[ri] = { ...row, description: e.target.value };
+                      next[si] = { ...sec, rows };
+                      setSections(next);
+                    }}
+                  />
+                  <div className="flex gap-2">
+                    <Input
+                      placeholder="ID (opcional, auto se vazio)"
+                      value={row.rowId}
+                      onChange={(e) => {
+                        const next = [...sections];
+                        const rows = [...sec.rows];
+                        rows[ri] = { ...row, rowId: e.target.value };
+                        next[si] = { ...sec, rows };
+                        setSections(next);
+                      }}
+                      className="text-[11px] font-mono"
+                    />
+                    {sec.rows.length > 1 && (
+                      <button
+                        type="button"
+                        className="size-8 shrink-0 grid place-items-center rounded-lg hover:bg-destructive/10 text-destructive"
+                        onClick={() => {
+                          const next = [...sections];
+                          next[si] = { ...sec, rows: sec.rows.filter((_, i) => i !== ri) };
+                          setSections(next);
+                        }}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="w-full h-8 text-[11px]"
+                onClick={() => {
+                  const next = [...sections];
+                  next[si] = {
+                    ...sec,
+                    rows: [...sec.rows, { title: "", description: "", rowId: "" }],
+                  };
+                  setSections(next);
+                }}
+              >
+                <Plus className="size-3 mr-1" /> Adicionar item
+              </Button>
+            </div>
+          ))}
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="w-full h-8 text-[11px]"
+            disabled={sections.length >= 10}
+            onClick={() =>
+              setSections([
+                ...sections,
+                { title: "", rows: [{ title: "", description: "", rowId: "" }] },
+              ])
+            }
+          >
+            <Plus className="size-3 mr-1" /> Nova seção
+          </Button>
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Cancelar
           </Button>
-          <Button onClick={() => mut.mutate()} disabled={mut.isPending}>
+          <Button onClick={() => mut.mutate()} disabled={mut.isPending || !title.trim()}>
             {mut.isPending ? <Loader2 className="size-4 animate-spin" /> : "Enviar"}
           </Button>
         </DialogFooter>
@@ -3140,21 +4294,62 @@ function ButtonDialog({
   const [title, setTitle] = useState("Oferta");
   const [desc, setDesc] = useState("Confira abaixo");
   const [footer, setFooter] = useState("");
-  const [buttonsRaw, setButtonsRaw] = useState(
-    '[{"type":"reply","displayText":"Sim","id":"sim"},{"type":"url","displayText":"Site","url":"https://exemplo.com"}]',
-  );
+  const [buttons, setButtons] = useState<ButtonDraft[]>(DEFAULT_BUTTONS);
   const sendBtnFn = useServerFn(sendButton);
+
+  useEffect(() => {
+    if (!open) {
+      setTitle("Oferta");
+      setDesc("Confira abaixo");
+      setFooter("");
+      setButtons([...DEFAULT_BUTTONS]);
+    }
+  }, [open]);
+
   const mut = useMutation({
     mutationFn: () => {
-      const buttons = JSON.parse(buttonsRaw);
+      const built = buttons
+        .map((b) => {
+          if (!b.displayText.trim()) return null;
+          if (b.type === "reply")
+            return {
+              type: "reply" as const,
+              displayText: b.displayText.trim(),
+              id: b.id.trim() || slugRowId(b.displayText, "btn"),
+            };
+          if (b.type === "url") {
+            if (!b.url.trim()) throw new Error("Informe a URL do botão");
+            return { type: "url" as const, displayText: b.displayText.trim(), url: b.url.trim() };
+          }
+          if (b.type === "call") {
+            if (!b.phoneNumber.trim()) throw new Error("Informe o telefone do botão de ligação");
+            return {
+              type: "call" as const,
+              displayText: b.displayText.trim(),
+              phoneNumber: b.phoneNumber.replace(/\D+/g, ""),
+            };
+          }
+          if (!b.key.trim()) throw new Error("Informe a chave PIX");
+          return {
+            type: "pix" as const,
+            currency: "BRL",
+            name: b.name.trim() || b.displayText.trim(),
+            keyType: b.keyType,
+            key: b.key.trim(),
+          };
+        })
+        .filter(Boolean);
+
+      if (built.length === 0) throw new Error("Adicione pelo menos um botão");
+
       return sendBtnFn({
         data: {
           instanceName: instance,
-          number: jidToPhone(jid),
-          title,
-          description: desc,
-          footer: footer || undefined,
-          buttons,
+          number: messageNumberFromJid(jid),
+          title: title.trim(),
+          description: desc.trim(),
+          footer: footer.trim() || undefined,
+          buttons: built as any,
         },
       });
     },
@@ -3165,41 +4360,173 @@ function ButtonDialog({
     },
     onError: (e) => toast.error((e as Error).message),
   });
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Enviar botões interativos</DialogTitle>
+          <DialogDescription>Configure cada botão — sem editar JSON.</DialogDescription>
         </DialogHeader>
-        <div className="space-y-3 max-h-[60vh] overflow-y-auto">
+        <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
           <Input placeholder="Título" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <Input
+          <Textarea
             placeholder="Descrição"
             value={desc}
             onChange={(e) => setDesc(e.target.value)}
+            rows={2}
+            className="resize-none"
           />
           <Input
             placeholder="Rodapé (opcional)"
             value={footer}
             onChange={(e) => setFooter(e.target.value)}
           />
-          <div>
-            <label className="text-[11px] text-muted-foreground mb-1 block">
-              Botões (JSON) — tipos: reply, url, call, pix
-            </label>
-            <textarea
-              value={buttonsRaw}
-              onChange={(e) => setButtonsRaw(e.target.value)}
-              rows={6}
-              className="w-full bg-muted border border-border/10 rounded-lg px-3 py-2 text-[12px] font-mono"
-            />
-          </div>
+
+          {buttons.map((btn, bi) => (
+            <div
+              key={bi}
+              className="rounded-xl border border-border/15 p-3 space-y-2 bg-muted/30"
+            >
+              <div className="flex items-center gap-2">
+                <select
+                  value={btn.type}
+                  onChange={(e) => {
+                    const t = e.target.value as ButtonDraft["type"];
+                    const next = [...buttons];
+                    if (t === "reply") next[bi] = { type: "reply", displayText: "", id: "" };
+                    else if (t === "url") next[bi] = { type: "url", displayText: "", url: "" };
+                    else if (t === "call")
+                      next[bi] = { type: "call", displayText: "", phoneNumber: "" };
+                    else
+                      next[bi] = {
+                        type: "pix",
+                        displayText: "",
+                        name: "",
+                        keyType: "random",
+                        key: "",
+                      };
+                    setButtons(next);
+                  }}
+                  className="flex-1 h-9 rounded-lg bg-background border border-border/10 px-2 text-[12px]"
+                >
+                  <option value="reply">Resposta rápida</option>
+                  <option value="url">Link (URL)</option>
+                  <option value="call">Ligar</option>
+                  <option value="pix">PIX</option>
+                </select>
+                {buttons.length > 1 && (
+                  <button
+                    type="button"
+                    className="size-8 shrink-0 grid place-items-center rounded-lg hover:bg-destructive/10 text-destructive"
+                    onClick={() => setButtons(buttons.filter((_, i) => i !== bi))}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                )}
+              </div>
+              <Input
+                placeholder="Texto do botão"
+                value={btn.displayText}
+                onChange={(e) => {
+                  const next = [...buttons];
+                  next[bi] = { ...btn, displayText: e.target.value } as ButtonDraft;
+                  setButtons(next);
+                }}
+              />
+              {btn.type === "reply" && (
+                <Input
+                  placeholder="ID da resposta (opcional)"
+                  value={btn.id}
+                  onChange={(e) => {
+                    const next = [...buttons];
+                    next[bi] = { ...btn, id: e.target.value };
+                    setButtons(next);
+                  }}
+                  className="text-[11px] font-mono"
+                />
+              )}
+              {btn.type === "url" && (
+                <Input
+                  placeholder="https://..."
+                  value={btn.url}
+                  onChange={(e) => {
+                    const next = [...buttons];
+                    next[bi] = { ...btn, url: e.target.value };
+                    setButtons(next);
+                  }}
+                />
+              )}
+              {btn.type === "call" && (
+                <Input
+                  placeholder="Telefone com DDI"
+                  value={btn.phoneNumber}
+                  onChange={(e) => {
+                    const next = [...buttons];
+                    next[bi] = { ...btn, phoneNumber: e.target.value };
+                    setButtons(next);
+                  }}
+                />
+              )}
+              {btn.type === "pix" && (
+                <>
+                  <Input
+                    placeholder="Nome do recebedor"
+                    value={btn.name}
+                    onChange={(e) => {
+                      const next = [...buttons];
+                      next[bi] = { ...btn, name: e.target.value };
+                      setButtons(next);
+                    }}
+                  />
+                  <select
+                    value={btn.keyType}
+                    onChange={(e) => {
+                      const next = [...buttons];
+                      next[bi] = {
+                        ...btn,
+                        keyType: e.target.value as "random" | "cpf" | "cnpj" | "email" | "phone",
+                      };
+                      setButtons(next);
+                    }}
+                    className="w-full h-9 rounded-lg bg-background border border-border/10 px-2 text-[12px]"
+                  >
+                    <option value="random">Chave aleatória</option>
+                    <option value="cpf">CPF</option>
+                    <option value="cnpj">CNPJ</option>
+                    <option value="email">E-mail</option>
+                    <option value="phone">Telefone</option>
+                  </select>
+                  <Input
+                    placeholder="Chave PIX"
+                    value={btn.key}
+                    onChange={(e) => {
+                      const next = [...buttons];
+                      next[bi] = { ...btn, key: e.target.value };
+                      setButtons(next);
+                    }}
+                  />
+                </>
+              )}
+            </div>
+          ))}
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="w-full h-8 text-[11px]"
+            disabled={buttons.length >= 5}
+            onClick={() => setButtons([...buttons, { type: "reply", displayText: "", id: "" }])}
+          >
+            <Plus className="size-3 mr-1" /> Adicionar botão
+          </Button>
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Cancelar
           </Button>
-          <Button onClick={() => mut.mutate()} disabled={mut.isPending}>
+          <Button onClick={() => mut.mutate()} disabled={mut.isPending || !title.trim()}>
             {mut.isPending ? <Loader2 className="size-4 animate-spin" /> : "Enviar"}
           </Button>
         </DialogFooter>
@@ -3222,36 +4549,49 @@ function CatalogDialog({
   onSent: () => void;
 }) {
   const [body, setBody] = useState("Produtos em destaque");
-  const [cardsRaw, setCardsRaw] = useState(
-    JSON.stringify(
-      [
-        {
-          body: "Produto 1\nCategoria Exemplo | SKU 12345",
-          footer: "R$ 99,90",
-          imageUrl: "https://picsum.photos/seed/prod1/600/400",
-          url: "https://exemplo.com/produto1",
-        },
-        {
-          body: "Produto 2\nCategoria Exemplo | SKU 67890",
-          footer: "R$ 149,90",
-          imageUrl: "https://picsum.photos/seed/prod2/600/400",
-          url: "https://exemplo.com/produto2",
-        },
-      ],
-      null,
-      2,
-    ),
-  );
+  const [cards, setCards] = useState<CatalogCardDraft[]>(DEFAULT_CATALOG_CARDS);
   const sendCarouselFn = useServerFn(sendCarouselEvo);
+
+  useEffect(() => {
+    if (!open) {
+      setBody("Produtos em destaque");
+      setCards([...DEFAULT_CATALOG_CARDS]);
+    }
+  }, [open]);
+
   const mut = useMutation({
-    mutationFn: () => {
-      const cards = JSON.parse(cardsRaw);
+    mutationFn: async () => {
+      const built = cards
+        .filter((c) => c.body.trim() && (c.imageUrl.trim() || c.linkUrl.trim()))
+        .map((c, i) => {
+          if (!c.imageUrl.trim()) throw new Error(`Card ${i + 1}: informe imagem (arquivo ou URL)`);
+          if (!c.linkUrl.trim()) throw new Error(`Card ${i + 1}: informe o link do botão`);
+          let imageUrl = c.imageUrl.trim();
+          if (!imageUrl.startsWith("http") && !imageUrl.startsWith("data:")) {
+            imageUrl = `data:image/jpeg;base64,${imageUrl}`;
+          }
+          return {
+            body: c.body.trim(),
+            footer: c.footer.trim() || undefined,
+            imageUrl,
+            buttons: [
+              {
+                type: "url" as const,
+                displayText: c.buttonLabel.trim() || "Ver detalhes",
+                url: c.linkUrl.trim(),
+              },
+            ],
+          };
+        });
+
+      if (built.length === 0) throw new Error("Adicione pelo menos um card válido");
+
       return sendCarouselFn({
         data: {
           instanceName: instance,
-          number: jidToPhone(jid),
-          body,
-          cards,
+          number: messageNumberFromJid(jid),
+          body: body.trim(),
+          cards: built,
         },
       });
     },
@@ -3262,35 +4602,146 @@ function CatalogDialog({
     },
     onError: (e) => toast.error((e as Error).message),
   });
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Enviar catálogo (carrossel)</DialogTitle>
+          <DialogDescription>Um card por produto — imagem, texto e link.</DialogDescription>
         </DialogHeader>
-        <div className="space-y-3 max-h-[60vh] overflow-y-auto">
-          <Input
-            placeholder="Mensagem principal"
+        <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
+          <Textarea
+            placeholder="Mensagem principal acima do carrossel"
             value={body}
             onChange={(e) => setBody(e.target.value)}
+            rows={2}
+            className="resize-none"
           />
-          <div>
-            <label className="text-[11px] text-muted-foreground mb-1 block">
-              Cards (JSON) — body, footer, imageUrl, url
-            </label>
-            <textarea
-              value={cardsRaw}
-              onChange={(e) => setCardsRaw(e.target.value)}
-              rows={8}
-              className="w-full bg-muted border border-border/10 rounded-lg px-3 py-2 text-[12px] font-mono"
-            />
-          </div>
+
+          {cards.map((card, ci) => (
+            <div
+              key={ci}
+              className="rounded-xl border border-border/15 p-3 space-y-2 bg-muted/30"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                  Card {ci + 1}
+                </span>
+                {cards.length > 1 && (
+                  <button
+                    type="button"
+                    className="size-7 grid place-items-center rounded-lg hover:bg-destructive/10 text-destructive"
+                    onClick={() => setCards(cards.filter((_, i) => i !== ci))}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                )}
+              </div>
+              <Textarea
+                placeholder="Título e descrição do produto"
+                value={card.body}
+                onChange={(e) => {
+                  const next = [...cards];
+                  next[ci] = { ...card, body: e.target.value };
+                  setCards(next);
+                }}
+                rows={2}
+                className="resize-none text-[13px]"
+              />
+              <Input
+                placeholder="Preço / rodapé (ex: R$ 99,90)"
+                value={card.footer}
+                onChange={(e) => {
+                  const next = [...cards];
+                  next[ci] = { ...card, footer: e.target.value };
+                  setCards(next);
+                }}
+              />
+              <div className="flex gap-2">
+                <Input
+                  placeholder="URL da imagem"
+                  value={card.imageUrl.startsWith("data:") ? "" : card.imageUrl}
+                  onChange={(e) => {
+                    const next = [...cards];
+                    next[ci] = { ...card, imageUrl: e.target.value };
+                    setCards(next);
+                  }}
+                  className="flex-1"
+                />
+                <label className="shrink-0">
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      try {
+                        const { base64, mimetype } = await readFileAsBase64(f);
+                        const next = [...cards];
+                        next[ci] = {
+                          ...card,
+                          imageUrl: `data:${mimetype};base64,${base64}`,
+                        };
+                        setCards(next);
+                        toast.success("Imagem anexada ao card");
+                      } catch (err) {
+                        toast.error((err as Error).message);
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                  <span className="inline-flex h-9 items-center px-3 rounded-lg border border-border/10 text-[11px] cursor-pointer hover:bg-accent">
+                    Anexar
+                  </span>
+                </label>
+              </div>
+              {card.imageUrl.startsWith("data:") && (
+                <p className="text-[10px] text-green-5/80">Imagem anexada do computador</p>
+              )}
+              <Input
+                placeholder="Link do botão (https://...)"
+                value={card.linkUrl}
+                onChange={(e) => {
+                  const next = [...cards];
+                  next[ci] = { ...card, linkUrl: e.target.value };
+                  setCards(next);
+                }}
+              />
+              <Input
+                placeholder="Texto do botão"
+                value={card.buttonLabel}
+                onChange={(e) => {
+                  const next = [...cards];
+                  next[ci] = { ...card, buttonLabel: e.target.value };
+                  setCards(next);
+                }}
+              />
+            </div>
+          ))}
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="w-full h-8 text-[11px]"
+            disabled={cards.length >= 10}
+            onClick={() =>
+              setCards([
+                ...cards,
+                { body: "", footer: "", imageUrl: "", linkUrl: "", buttonLabel: "Ver detalhes" },
+              ])
+            }
+          >
+            <Plus className="size-3 mr-1" /> Adicionar card
+          </Button>
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             Cancelar
           </Button>
-          <Button onClick={() => mut.mutate()} disabled={mut.isPending}>
+          <Button onClick={() => mut.mutate()} disabled={mut.isPending || !body.trim()}>
             {mut.isPending ? <Loader2 className="size-4 animate-spin" /> : "Enviar"}
           </Button>
         </DialogFooter>
@@ -3315,14 +4766,13 @@ function ChatComposer({
   onClearReply?: () => void;
 }) {
   const [text, setText] = useState("");
-  const [showMenu, setShowMenu] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
   const [mediaOpen, setMediaOpen] = useState(false);
   const [listOpen, setListOpen] = useState(false);
   const [buttonOpen, setButtonOpen] = useState(false);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const sendTextFn = useServerFn(sendText);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
 
   const sendMut = useMutation({
     mutationFn: async (body: string) => {
@@ -3352,21 +4802,11 @@ function ChatComposer({
     }
   }, [text]);
 
-  useEffect(() => {
-    function handleClick(e: MouseEvent) {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setShowMenu(false);
-      }
-    }
-    if (showMenu) document.addEventListener("mousedown", handleClick);
-    return () => document.removeEventListener("mousedown", handleClick);
-  }, [showMenu]);
-
   const menuActions = [
-    { icon: Image, label: "Imagem", onClick: () => { setShowMenu(false); setMediaOpen(true); } },
-    { icon: List, label: "Lista", onClick: () => { setShowMenu(false); setListOpen(true); } },
-    { icon: Hand, label: "Botões", onClick: () => { setShowMenu(false); setButtonOpen(true); } },
-    { icon: LayoutGrid, label: "Catálogo", onClick: () => { setShowMenu(false); setCatalogOpen(true); } },
+    { icon: Image, label: "Imagem / arquivo", onClick: () => { setAttachOpen(false); setMediaOpen(true); } },
+    { icon: List, label: "Lista", onClick: () => { setAttachOpen(false); setListOpen(true); } },
+    { icon: Hand, label: "Botões", onClick: () => { setAttachOpen(false); setButtonOpen(true); } },
+    { icon: LayoutGrid, label: "Catálogo", onClick: () => { setAttachOpen(false); setCatalogOpen(true); } },
   ];
 
   function handleSend() {
@@ -3418,29 +4858,35 @@ function ChatComposer({
             }}
           />
           <div className="flex items-center justify-between px-2 pb-1">
-            <div className="flex items-center gap-0.5 relative" ref={menuRef}>
-              <button
-                onClick={() => setShowMenu(!showMenu)}
-                className="size-8 rounded-lg grid place-items-center text-muted-foreground/60 hover:text-foreground hover:bg-white/5 transition-all"
-                title="Anexar"
+            <Popover open={attachOpen} onOpenChange={setAttachOpen}>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  className="size-8 rounded-lg grid place-items-center text-muted-foreground/60 hover:text-foreground hover:bg-white/5 transition-all"
+                  title="Anexar"
+                >
+                  <Plus className="size-4" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent
+                side="top"
+                align="start"
+                collisionPadding={16}
+                className="w-auto min-w-[168px] p-1.5 rounded-xl bg-popover text-popover-foreground border border-border/20 shadow-2xl"
               >
-                <Plus className="size-4" />
-              </button>
-              {showMenu && (
-                <div className="absolute bottom-full left-0 mb-2 bg-popover border border-border/10 rounded-xl shadow-2xl p-1.5 min-w-[160px] animate-in fade-in slide-in-from-bottom-2">
-                  {menuActions.map((a) => (
-                    <button
-                      key={a.label}
-                      onClick={a.onClick}
-                      className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-[13px] text-foreground/80 hover:bg-accent transition-all"
-                    >
-                      <a.icon className="size-4 text-muted-foreground" />
-                      {a.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+                {menuActions.map((a) => (
+                  <button
+                    key={a.label}
+                    type="button"
+                    onClick={a.onClick}
+                    className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-[13px] text-foreground/80 hover:bg-accent transition-all"
+                  >
+                    <a.icon className="size-4 text-muted-foreground" />
+                    {a.label}
+                  </button>
+                ))}
+              </PopoverContent>
+            </Popover>
             <button
               disabled={!text.trim() || sendMut.isPending}
               onClick={handleSend}

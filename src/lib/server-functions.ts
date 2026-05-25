@@ -137,7 +137,7 @@ export const getConversationCategorySettings = createServerFn({ method: "GET" })
       if (!dbInstance) {
         return {
           categories: [...DEFAULT_CONVERSATION_CATEGORIES],
-          visibleCategories: ["lead", "group"],
+          visibleCategories: [...DEFAULT_CONVERSATION_CATEGORIES],
         };
       }
 
@@ -147,7 +147,7 @@ export const getConversationCategorySettings = createServerFn({ method: "GET" })
       console.error("Error in getConversationCategorySettings:", error.message);
       return {
         categories: [...DEFAULT_CONVERSATION_CATEGORIES],
-        visibleCategories: ["lead", "group"],
+        visibleCategories: [...DEFAULT_CONVERSATION_CATEGORIES],
       };
     }
   },
@@ -243,9 +243,11 @@ export const syncInstances = createServerFn({ method: "POST" })
       const existing = await db.getInstances();
       const existingNames = new Set(existing.map((i) => i.name));
 
+      let maxOrder = existing.reduce((m, i) => Math.max(m, i.display_order ?? 0), -1);
       let synced = 0;
       for (const inst of instances) {
         if (!existingNames.has(inst.name)) {
+          maxOrder += 1;
           await db.upsertInstance({
             id: inst.name,
             name: inst.name,
@@ -253,6 +255,7 @@ export const syncInstances = createServerFn({ method: "POST" })
             api_key: "",
             webhook_token: "",
             is_active: inst.state === "open" ? 1 : 0,
+            display_order: maxOrder,
           });
           synced++;
         }
@@ -490,6 +493,24 @@ export const updateInstanceAlias = createServerFn({ method: "POST" })
       return db.updateInstanceAlias(data.id, data.alias);
     } catch (error: any) {
       console.error("Error in updateInstanceAlias:", error.message);
+      return { ok: false, error: error.message };
+    }
+  });
+
+export const updateInstanceOrder = createServerFn({ method: "POST" })
+  .inputValidator((order: string[]) => order.filter((n) => typeof n === "string" && n.trim()))
+  .handler(async ({ data: order, context }) => {
+    try {
+      const ctx = context as any;
+      const env = ctx?.cloudflare?.env || ctx?.env || (globalThis as any).env || process.env;
+      const dbInstance = env?.DB || (globalThis as any).DB || env?.ggailabs_leadflow;
+
+      if (!dbInstance) return { ok: false, error: "no_db" };
+
+      const db = new DatabaseService(dbInstance);
+      return db.updateInstanceOrder(order);
+    } catch (error: any) {
+      console.error("Error in updateInstanceOrder:", error.message);
       return { ok: false, error: error.message };
     }
   });

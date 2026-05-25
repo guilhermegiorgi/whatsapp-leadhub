@@ -35,6 +35,9 @@ import {
 import { cn } from "@/lib/utils";
 import { TextMono, TextSmall } from "@/components/Typography";
 import { listInstances } from "@/lib/evolution.functions";
+import { pickInstanceName, pickInstanceState, type EvoInstance } from "@/lib/evolution-instance";
+import { formatPhoneFromJid } from "@/lib/phone-format";
+import { instanceOrderFromDb, sortInstancesByOrder } from "@/lib/instance-order";
 import { getInstances, syncInstances } from "@/lib/server-functions";
 
 const navItems = [
@@ -178,14 +181,11 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
   // Auto-sync Evolution instances to DB so alias lookup works
   useEffect(() => {
     if (!data?.instances) return;
-    const evoInstances = data.instances as Array<{
-      instanceName?: string;
-      state?: string;
-    }>;
+    const evoInstances = data.instances as EvoInstance[];
     const syncPayload = evoInstances
       .map((i) => ({
-        name: i.instanceName ?? "",
-        state: i.state,
+        name: pickInstanceName(i),
+        state: pickInstanceState(i),
       }))
       .filter((i) => i.name);
     if (syncPayload.length === 0) return;
@@ -193,7 +193,6 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
     let cancelled = false;
     syncFn({ data: syncPayload }).then((res) => {
       if (!cancelled && (res?.synced ?? 0) > 0) {
-        queryClient.invalidateQueries({ queryKey: ["sidebar", "db-instances"] });
         queryClient.invalidateQueries({ queryKey: ["instances", "aliases"] });
       }
     });
@@ -203,8 +202,8 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
     };
   }, [data, queryClient, syncFn]);
 
-  const { data: dbInstances, isLoading: dbLoading } = useQuery({
-    queryKey: ["sidebar", "db-instances"],
+  const { data: dbInstances } = useQuery({
+    queryKey: ["instances", "aliases"],
     queryFn: () => getInstancesFn(),
     staleTime: 10000,
     refetchInterval: 30000,
@@ -214,22 +213,28 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
   const aliasMap = useMemo(() => {
     const map: Record<string, string> = {};
     if (dbInstances && Array.isArray(dbInstances)) {
-      dbInstances.forEach((inst: any) => {
-        const key = inst.name ?? inst.instanceName ?? "";
-        const val = inst.alias ?? "";
-        if (key) map[key] = val;
+      dbInstances.forEach((inst: { id?: string; name?: string; alias?: string }) => {
+        const alias = inst.alias?.trim() ?? "";
+        if (!alias) return;
+        if (inst.name) map[inst.name] = alias;
+        if (inst.id) map[inst.id] = alias;
       });
     }
     return map;
   }, [dbInstances]);
 
-  const instances = (data?.instances ?? []) as Array<{
-    instanceName?: string;
-    state?: string;
-    ownerJid?: string;
-    profileName?: string;
-    connectionStatus?: string;
-  }>;
+  const instances = (data?.instances ?? []) as EvoInstance[];
+
+  const sortedInstances = useMemo(() => {
+    const names = instances.map((i) => pickInstanceName(i)).filter(Boolean);
+    const order = instanceOrderFromDb(
+      (dbInstances ?? []) as Array<{ name: string; display_order?: number }>,
+    );
+    const byName = new Map(instances.map((i) => [pickInstanceName(i), i]));
+    return sortInstancesByOrder(names, order)
+      .map((name) => byName.get(name))
+      .filter((i): i is EvoInstance => !!i);
+  }, [instances, dbInstances]);
 
   if (isLoading) {
     return (
@@ -252,30 +257,22 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
 
   return (
     <div className={cn("space-y-3", collapsed && "space-y-2")}>
-      {instances.map((inst, instIdx) => {
-        const name = inst.instanceName ?? `instance-${instIdx}`;
-        const state = inst.state ?? inst.connectionStatus ?? "close";
+      {sortedInstances.map((inst, instIdx) => {
+        const instanceKey = pickInstanceName(inst) || `instance-${instIdx}`;
+        const state = pickInstanceState(inst);
         const isOnline = state === "open";
-        const phone = inst.ownerJid ? inst.ownerJid.split("@")[0] : "";
-        const formattedPhone =
-          phone.length > 4 ? `${phone.slice(0, -4)}-${phone.slice(-4)}` : phone;
+        const formattedPhone = inst.ownerJid ? formatPhoneFromJid(inst.ownerJid) : "";
 
-        const dbLoaded = !dbLoading && dbInstances;
-        const instanceKey = inst.instanceName ?? "";
-        const alias = dbLoaded && instanceKey ? aliasMap[instanceKey] : undefined;
-        const displayName =
-          alias && alias.trim() ? alias : instanceKey || `Instância ${instIdx + 1}`;
+        const alias = aliasMap[instanceKey];
+        const displayName = alias || inst.profileName || instanceKey;
 
         if (collapsed) {
-          const display =
-            alias && alias.trim()
-              ? alias.slice(0, 2)
-              : instanceKey
-                ? instanceKey.slice(0, 2)
-                : "IN";
+          const display = alias
+            ? alias.slice(0, 2).toUpperCase()
+            : instanceKey.slice(0, 2).toUpperCase() || "IN";
           return (
             <div
-              key={`${instanceKey || name}-${instIdx}`}
+              key={`${instanceKey}-${instIdx}`}
               className="flex flex-col items-center justify-center gap-1 opacity-60 hover:opacity-100 transition-opacity min-h-[40px]"
             >
               <div
@@ -302,15 +299,17 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
 
         return (
           <div
-            key={`${name}-${instIdx}`}
+            key={`${instanceKey}-${instIdx}`}
             className="frost-border rounded-xl px-3 py-3 bg-white/[0.01] group/status hover:bg-white/[0.03] transition-all shadow-sm"
           >
             <div className="flex items-center justify-between mb-1.5">
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] font-black font-mono px-1.5 rounded border border-current bg-current/5 text-muted-foreground">
+              <div className="flex flex-col gap-0.5 min-w-0">
+                <span className="text-[11px] font-semibold tracking-tight text-foreground truncate">
                   {displayName}
                 </span>
-                <TextSmall className="text-[9px] opacity-40">Instância</TextSmall>
+                {alias && instanceKey !== displayName && (
+                  <TextSmall className="text-[9px] opacity-40 truncate">{instanceKey}</TextSmall>
+                )}
               </div>
               <span
                 className={cn("flex items-center gap-1 text-[9px] font-mono font-bold", stateColor)}
@@ -334,7 +333,7 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
                 strokeWidth={2.5}
               />
               <TextMono className="text-[11px] group-hover/status:text-foreground tracking-tighter">
-                {formattedPhone ? `+${formattedPhone}` : "Sem número"}
+                {formattedPhone || "Sem número"}
               </TextMono>
             </div>
           </div>
