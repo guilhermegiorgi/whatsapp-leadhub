@@ -4,6 +4,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { evolutionFetch, normalizePhone } from "./evolution.server";
+import { isLidJid, resolveChatJid, resolveParticipantJid } from "./whatsapp-jid";
 
 /* ----------------------------- shared schemas ----------------------------- */
 
@@ -188,11 +189,9 @@ export const getInstanceSettings = createServerFn({ method: "GET" })
 const QuotedSchema = z
   .object({
     key: z.object({
-      remoteJid: z.string(),
-      fromMe: z.boolean(),
       id: z.string(),
     }),
-    message: z.object({ conversation: z.string() }),
+    message: z.any(),
   })
   .optional();
 
@@ -216,7 +215,10 @@ export const sendText = createServerFn({ method: "POST" })
       text: data.text,
       delay: data.delay ?? 1200,
     };
-    if (data.quoted) body.quoted = data.quoted;
+    if (data.quoted) {
+      body.quoted = data.quoted;
+      console.log("[sendText] quoted body:", JSON.stringify(body).slice(0, 600));
+    }
     if (data.mentioned) body.mentioned = data.mentioned;
     if (data.mentionsEveryOne !== undefined) body.mentionsEveryOne = data.mentionsEveryOne;
 
@@ -359,6 +361,33 @@ export const sendReaction = createServerFn({ method: "POST" })
     }),
   );
 
+export const deleteMessage = createServerFn({ method: "POST" })
+  .inputValidator((input) =>
+    z
+      .object({
+        instanceName: InstanceName,
+        key: z.object({
+          remoteJid: z.string(),
+          fromMe: z.boolean(),
+          id: z.string(),
+          participant: z.string().optional(),
+        }),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data }) =>
+    evolutionFetch({
+      method: "POST",
+      path: `/chat/deleteMessageForEveryone/${encodeURIComponent(data.instanceName)}`,
+      body: {
+        id: data.key.id,
+        remoteJid: data.key.remoteJid,
+        fromMe: data.key.fromMe,
+        participant: data.key.participant || "",
+      },
+    }),
+  );
+
 export const sendPoll = createServerFn({ method: "POST" })
   .inputValidator((input) =>
     z
@@ -420,6 +449,39 @@ export const sendList = createServerFn({ method: "POST" })
     }),
   );
 
+const ReplyButtonSchema = z.object({
+  type: z.literal("reply"),
+  displayText: z.string().min(1).max(40),
+  id: z.string().max(80),
+});
+
+const UrlButtonSchema = z.object({
+  type: z.literal("url"),
+  displayText: z.string().min(1).max(40),
+  url: z.string().url(),
+});
+
+const CallButtonSchema = z.object({
+  type: z.literal("call"),
+  displayText: z.string().min(1).max(40),
+  phoneNumber: z.string().min(8).max(40),
+});
+
+const PixButtonSchema = z.object({
+  type: z.literal("pix"),
+  currency: z.string().default("BRL"),
+  name: z.string().min(1).max(120),
+  keyType: z.enum(["random", "cpf", "cnpj", "email", "phone"]),
+  key: z.string().min(1),
+});
+
+const ButtonSchema = z.discriminatedUnion("type", [
+  ReplyButtonSchema,
+  UrlButtonSchema,
+  CallButtonSchema,
+  PixButtonSchema,
+]);
+
 export const sendButton = createServerFn({ method: "POST" })
   .inputValidator((input) =>
     z
@@ -429,18 +491,7 @@ export const sendButton = createServerFn({ method: "POST" })
         title: z.string().min(1).max(120),
         description: z.string().max(500),
         footer: z.string().max(120).optional(),
-        buttons: z
-          .array(
-            z.object({
-              type: z.enum(["reply", "url", "call"]),
-              displayText: z.string().min(1).max(40),
-              id: z.string().max(80).optional(),
-              url: z.string().url().optional(),
-              phoneNumber: z.string().min(8).max(40).optional(),
-            }),
-          )
-          .min(1)
-          .max(5),
+        buttons: z.array(ButtonSchema).min(1).max(5),
         delay: z.number().int().min(0).max(60_000).optional(),
       })
       .parse(input),
@@ -448,7 +499,37 @@ export const sendButton = createServerFn({ method: "POST" })
   .handler(async ({ data }) =>
     evolutionFetch({
       method: "POST",
-      path: `/message/sendButton/${encodeURIComponent(data.instanceName)}`,
+      path: `/message/sendButtons/${encodeURIComponent(data.instanceName)}`,
+      body: { ...data, number: normalizePhone(data.number) },
+    }),
+  );
+
+export const sendCarousel = createServerFn({ method: "POST" })
+  .inputValidator((input) =>
+    z
+      .object({
+        instanceName: InstanceName,
+        number: z.string().min(8).max(40),
+        body: z.string().min(1).max(500),
+        cards: z
+          .array(
+            z.object({
+              body: z.string().min(1).max(200),
+              footer: z.string().max(120).optional(),
+              imageUrl: z.string().url(),
+              buttons: z.array(ButtonSchema).min(1).max(3),
+            }),
+          )
+          .min(1)
+          .max(10),
+        delay: z.number().int().min(0).max(60_000).optional(),
+      })
+      .parse(input),
+  )
+  .handler(async ({ data }) =>
+    evolutionFetch({
+      method: "POST",
+      path: `/message/sendCarousel/${encodeURIComponent(data.instanceName)}`,
       body: { ...data, number: normalizePhone(data.number) },
     }),
   );
@@ -483,11 +564,34 @@ export const findChats = createServerFn({ method: "GET" })
       ignore404: true,
     });
 
-    // Filtra os status e broadcast para não poluir o painel
     if (Array.isArray(res)) {
-      return res.filter(
-        (c) => c.remoteJid !== "status@broadcast" && !c.remoteJid?.includes("@broadcast"),
-      );
+      return res
+        .filter((c) => {
+          const jid = c.remoteJid ?? c.id ?? c.jid ?? "";
+          if (!jid || jid === "status@broadcast") return false;
+          if (String(jid).includes("@broadcast")) return false;
+          return true;
+        })
+        .map((c) => {
+          const { jid } = resolveChatJid(c);
+          if (!jid) return c;
+          const patched =
+            jid === c.remoteJid
+              ? c
+              : {
+                  ...c,
+                  remoteJid: jid,
+                  remoteJidAlt: isLidJid(c.remoteJid) ? c.remoteJid : c.remoteJidAlt,
+                };
+          if (jid.endsWith("@g.us")) {
+            const subject =
+              patched.name ?? patched.subject ?? patched.groupMetadata?.subject ?? patched.pushName;
+            if (subject) {
+              return { ...patched, name: subject, pushName: subject };
+            }
+          }
+          return patched;
+        });
     }
     return res;
   });
@@ -516,12 +620,24 @@ export const findMessages = createServerFn({ method: "GET" })
       .parse(input),
   )
   .handler(async ({ data, context }) => {
-    // Run both in parallel — don't let local DB slow down Evolution response
+    const env = {
+      ...(process.env || {}),
+      ...((context as any)?.env || {}),
+      ...((context as any)?.cloudflare?.env || {}),
+      ...((globalThis as any).env || {}),
+    };
+    const dbInstance = env.DB || env.ggailabs_leadflow || (globalThis as any).DB;
+    let queryJid = data.remoteJid;
+    if (dbInstance) {
+      const db = new (await import("./services/db.service")).DatabaseService(dbInstance);
+      queryJid = await db.resolveCanonicalChatJid(data.instanceName, data.remoteJid);
+    }
+
     const evoPromise = evolutionFetch<any>({
       method: "POST",
       path: `/chat/findMessages/${encodeURIComponent(data.instanceName)}`,
       body: {
-        where: { key: { remoteJid: data.remoteJid } },
+        where: { key: { remoteJid: queryJid } },
         limit: data.limit,
       },
       ignore404: true,
@@ -529,16 +645,17 @@ export const findMessages = createServerFn({ method: "GET" })
 
     const localPromise = (async () => {
       try {
-        const env = {
-          ...(process.env || {}),
-          ...((context as any)?.env || {}),
-          ...((context as any)?.cloudflare?.env || {}),
-          ...((globalThis as any).env || {}),
-        };
-        const dbInstance = env.DB || env.ggailabs_leadflow || (globalThis as any).DB;
         if (dbInstance) {
           const db = new (await import("./services/db.service")).DatabaseService(dbInstance);
-          return await db.getMessagesSmart(data.remoteJid, data.limit);
+          const primary = await db.getMessagesSmart(queryJid, data.limit);
+          if (queryJid !== data.remoteJid) {
+            const alt = await db.getMessagesSmart(data.remoteJid, data.limit);
+            const seen = new Set(primary.map((m: { id: string }) => m.id));
+            for (const m of alt) {
+              if (!seen.has(m.id)) primary.push(m);
+            }
+          }
+          return primary;
         }
       } catch (err) {
         console.error("[findMessages] Local DB error:", err);
@@ -576,6 +693,8 @@ export const findMessages = createServerFn({ method: "GET" })
             from_me: m.from_me,
             timestamp: m.timestamp,
             type: m.type,
+            sender_name: m.sender_name ?? null,
+            participant_jid: m.participant_jid ?? null,
             raw_message: rawMessage,
           };
         })
@@ -618,12 +737,16 @@ export const findMessages = createServerFn({ method: "GET" })
         if (keys.length > 0) type = keys[0];
       }
 
+      const isGroup = m.key?.remoteJid?.endsWith("@g.us");
+
       msgMap.set(id, {
         id,
         content: m.message?.conversation || m.message?.extendedTextMessage?.text || m.content || "",
         from_me: m.key?.fromMe ? 1 : 0,
         timestamp: new Date((m.messageTimestamp || Date.now() / 1000) * 1000).toISOString(),
         type,
+        sender_name: isGroup ? m.pushName || null : null,
+        participant_jid: isGroup ? resolveParticipantJid(m.key) : null,
         raw_message: {
           key: m.key,
           message: m.message,
@@ -649,6 +772,8 @@ export const findMessages = createServerFn({ method: "GET" })
         from_me: m.from_me,
         timestamp: m.timestamp,
         type: m.type,
+        sender_name: m.sender_name ?? null,
+        participant_jid: m.participant_jid ?? null,
         raw_message: rawMessage,
       });
     });
@@ -783,3 +908,23 @@ export const findWebhook = createServerFn({ method: "GET" })
       ignore404: true,
     }),
   );
+
+/* ============================== GROUP INFO ================================ */
+
+export const findGroupInfo = createServerFn({ method: "GET" })
+  .inputValidator((input) =>
+    z.object({ instanceName: InstanceName, groupJid: z.string().min(1) }).parse(input),
+  )
+  .handler(async ({ data }) => {
+    try {
+      const result = await evolutionFetch<{ subject?: string; id?: string; [key: string]: any }>({
+        path: `/group/findGroupInfos/${encodeURIComponent(data.instanceName)}`,
+        query: { groupJid: data.groupJid },
+        ignore404: true,
+      });
+      return result;
+    } catch (err) {
+      console.warn("[findGroupInfo] Failed to fetch group info:", err);
+      return null;
+    }
+  });

@@ -1,4 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
+import {
+  collectLidMappingsFromWebhook,
+  resolveMessageKeyJid,
+  resolveParticipantJid,
+} from "../../../lib/whatsapp-jid";
 import { DatabaseService } from "../../../lib/services/db.service";
 
 const CORS = {
@@ -81,15 +86,13 @@ export const Route = createFileRoute("/api/public/evolution/webhook")({
               return jsonResponse({ ok: true });
             }
 
-            const rawJid = msgData.key.remoteJid;
-            const altJid = msgData.key.remoteJidAlt;
-            const rawIsLid = typeof rawJid === "string" && rawJid.endsWith("@lid");
-            const jid = rawIsLid ? altJid : rawJid;
+            const jid = resolveMessageKeyJid(msgData.key);
 
             if (!jid) {
-              console.warn("[webhook] Ignorando evento sem JID utilizável", {
-                rawJid,
-                altJid,
+              console.warn("[webhook] Ignorando evento sem JID utilizável (LID sem alt/Pn)", {
+                remoteJid: msgData.key.remoteJid,
+                remoteJidAlt: msgData.key.remoteJidAlt,
+                senderPn: msgData.key.senderPn,
               });
               return jsonResponse({ ok: true, ignored: true, reason: "no_jid" });
             }
@@ -175,18 +178,70 @@ export const Route = createFileRoute("/api/public/evolution/webhook")({
             const existingContact = await db.getContact(jid);
             const existingName =
               typeof existingContact?.name === "string" ? existingContact.name.trim() : "";
-            const incomingName = (msgData.pushName || data.pushName || jid.split("@")[0] || "").trim();
-            const stableName = existingName || incomingName;
+            const isGroup = jid.endsWith("@g.us");
+
+            let stableName: string;
+
+            if (isGroup) {
+              // For groups: resolve group subject, NEVER use pushName (that's the sender's name)
+              let groupSubject: string | undefined;
+
+              // Try 1: Check if payload includes groupMetadata.subject
+              groupSubject = data.groupMetadata?.subject || msgData.groupMetadata?.subject;
+
+              // Try 2: Call Evolution API to get group info
+              if (!groupSubject && instance) {
+                try {
+                  const { evolutionFetch } = await import("../../../lib/evolution.server");
+                  const groupInfo = await evolutionFetch<{ subject?: string }>({
+                    path: `/group/findGroupInfos/${encodeURIComponent(instance)}`,
+                    query: { groupJid: jid },
+                    ignore404: true,
+                  });
+                  groupSubject = groupInfo?.subject;
+                } catch (err) {
+                  console.warn("[webhook] Failed to fetch group info for", jid, err);
+                }
+              }
+
+              // Resolve: use group subject if found, else preserve existing name, else use JID prefix
+              if (groupSubject) {
+                stableName = existingName || groupSubject;
+                // If existing name looks like a sender's pushName (matches current sender), override with subject
+                const currentPushName = (msgData.pushName || data.pushName || "").trim();
+                if (
+                  existingName &&
+                  existingName === currentPushName &&
+                  groupSubject !== existingName
+                ) {
+                  stableName = groupSubject;
+                }
+              } else {
+                stableName = existingName || jid.split("@")[0];
+              }
+            } else {
+              // For 1:1: use pushName with existing-name preservation (unchanged behavior)
+              const incomingName = (
+                msgData.pushName ||
+                data.pushName ||
+                jid.split("@")[0] ||
+                ""
+              ).trim();
+              stableName = existingName || incomingName;
+            }
 
             await db.upsertContact({
               jid,
               instance_id: instance,
               name: stableName,
               phone: jid.split("@")[0],
-              type: jid.includes("@g.us") ? "group" : "lead",
+              type: isGroup ? "group" : "lead",
             });
 
-            // 2. Save Message with proper type and raw_message
+            // 2. Save Message with proper type, raw_message, and participant info for groups
+            const participantJid = isGroup ? resolveParticipantJid(msgData.key) : null;
+            const senderName = isGroup ? msgData.pushName || data.pushName || null : null;
+
             await db.saveMessage({
               id: messageId,
               contact_id: jid,
@@ -197,7 +252,16 @@ export const Route = createFileRoute("/api/public/evolution/webhook")({
               timestamp: new Date(
                 (msgData.messageTimestamp || Date.now() / 1000) * 1000,
               ).toISOString(),
+              participant_jid: participantJid,
+              sender_name: senderName,
             });
+
+            if (instance) {
+              const lidMappings = collectLidMappingsFromWebhook(msgData, messageObj);
+              if (lidMappings.length > 0) {
+                await db.upsertLidMappings(instance, lidMappings);
+              }
+            }
 
             // 3. Trigger AI Orchestrator
             const orchestrator = new (
@@ -205,6 +269,26 @@ export const Route = createFileRoute("/api/public/evolution/webhook")({
             ).OrchestratorService(env);
             await orchestrator.handleIncomingMessage(payload);
             console.log("[webhook] processed messages.upsert");
+          }
+
+          // Handle group subject updates
+          if ((normalizedEvent === "groups.update" || normalizedEvent === "group.update") && data) {
+            // Evolution API sends group updates as array or single object
+            const updates = Array.isArray(data) ? data : [data];
+
+            for (const update of updates) {
+              const groupJid = update.id || update.jid || update.remoteJid;
+              const newSubject = update.subject;
+
+              if (groupJid && newSubject) {
+                console.log(
+                  `[webhook] groups.update: updating name for ${groupJid} to "${newSubject}"`,
+                );
+                await db.updateContact(groupJid, { name: newSubject });
+              }
+            }
+
+            console.log("[webhook] processed groups.update");
           }
         } catch (err) {
           console.error("[webhook] Error processing event:", err);

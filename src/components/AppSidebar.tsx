@@ -252,8 +252,8 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
 
   return (
     <div className={cn("space-y-3", collapsed && "space-y-2")}>
-      {instances.map((inst) => {
-        const name = inst.instanceName ?? "—";
+      {instances.map((inst, instIdx) => {
+        const name = inst.instanceName ?? `instance-${instIdx}`;
         const state = inst.state ?? inst.connectionStatus ?? "close";
         const isOnline = state === "open";
         const phone = inst.ownerJid ? inst.ownerJid.split("@")[0] : "";
@@ -261,15 +261,21 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
           phone.length > 4 ? `${phone.slice(0, -4)}-${phone.slice(-4)}` : phone;
 
         const dbLoaded = !dbLoading && dbInstances;
-        const alias = dbLoaded ? aliasMap[name] : undefined;
-        const displayName = alias && alias.trim() ? alias : (name !== "—" ? name : "Instância");
+        const instanceKey = inst.instanceName ?? "";
+        const alias = dbLoaded && instanceKey ? aliasMap[instanceKey] : undefined;
+        const displayName =
+          alias && alias.trim() ? alias : instanceKey || `Instância ${instIdx + 1}`;
 
         if (collapsed) {
-          const alias = dbLoaded ? aliasMap[name] : undefined;
-          const display = alias && alias.trim() ? alias.slice(0, 2) : (name !== "—" ? name.slice(0, 2) : "IN");
+          const display =
+            alias && alias.trim()
+              ? alias.slice(0, 2)
+              : instanceKey
+                ? instanceKey.slice(0, 2)
+                : "IN";
           return (
             <div
-              key={name}
+              key={`${instanceKey || name}-${instIdx}`}
               className="flex flex-col items-center justify-center gap-1 opacity-60 hover:opacity-100 transition-opacity min-h-[40px]"
             >
               <div
@@ -296,7 +302,7 @@ function InstanceStatuses({ collapsed }: { collapsed: boolean }) {
 
         return (
           <div
-            key={name}
+            key={`${name}-${instIdx}`}
             className="frost-border rounded-xl px-3 py-3 bg-white/[0.01] group/status hover:bg-white/[0.03] transition-all shadow-sm"
           >
             <div className="flex items-center justify-between mb-1.5">

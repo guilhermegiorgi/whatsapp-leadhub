@@ -54,11 +54,8 @@ export class OrchestratorService {
       return;
     }
 
-    const key = data.key as { remoteJid?: string; remoteJidAlt?: string; fromMe?: boolean };
-    const rawJid = key.remoteJid;
-    const altJid = key.remoteJidAlt;
-    const rawIsLid = typeof rawJid === "string" && rawJid.endsWith("@lid");
-    const jid = rawIsLid ? altJid : rawJid;
+    const { resolveMessageKeyJid } = await import("../whatsapp-jid");
+    const jid = resolveMessageKeyJid(data.key as Parameters<typeof resolveMessageKeyJid>[0]);
     const message = data.message as Record<string, unknown> | undefined;
     const content =
       (message?.conversation as string) ||

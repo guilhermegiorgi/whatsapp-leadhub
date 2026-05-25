@@ -1,7 +1,33 @@
 import type { D1Contact, DispatchSettings } from "./db.service";
 import { EvolutionService } from "./evolution.service";
 
-export type DispatchType = "secretaria" | "comercial" | "followup";
+export type DispatchType = "secretaria" | "comercial" | "followup" | "catalog" | "campaign";
+
+export type CatalogCard = {
+  body: string;
+  footer?: string;
+  imageUrl: string;
+  url: string;
+};
+
+export type CampaignButton = {
+  type: "reply" | "url" | "call" | "pix";
+  displayText?: string;
+  id?: string;
+  url?: string;
+  phoneNumber?: string;
+  currency?: string;
+  name?: string;
+  keyType?: string;
+  key?: string;
+};
+
+export type CampaignData = {
+  title: string;
+  description: string;
+  footer?: string;
+  buttons: CampaignButton[];
+};
 
 function parseMetadata(raw?: string): Record<string, unknown> {
   if (!raw?.trim()) return {};
@@ -86,7 +112,8 @@ export class DispatchService {
   resolveTarget(type: DispatchType): string {
     if (type === "secretaria") return this.settings.secretaria;
     if (type === "comercial") return this.settings.comercial;
-    return this.settings.followupNotify;
+    if (type === "followup") return this.settings.followupNotify;
+    return "";
   }
 
   buildMessage(
@@ -119,6 +146,43 @@ export class DispatchService {
     try {
       await this.evolution.sendMessage(instanceId, target, text);
       return { ok: true, target, preview: text.slice(0, 120) };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: msg };
+    }
+  }
+
+  async sendCatalog(
+    instanceId: string,
+    target: string,
+    body: string,
+    cards: CatalogCard[],
+  ): Promise<{ ok: true; key: any } | { ok: false; error: string }> {
+    try {
+      const result = await this.evolution.sendCarousel(instanceId, target, {
+        body,
+        cards: cards.map((c) => ({
+          body: c.body,
+          footer: c.footer,
+          imageUrl: c.imageUrl,
+          buttons: [{ type: "url" as const, displayText: "Ver detalhes", url: c.url }],
+        })),
+      });
+      return { ok: true, key: (result as any)?.key };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: msg };
+    }
+  }
+
+  async sendCampaign(
+    instanceId: string,
+    target: string,
+    campaign: CampaignData,
+  ): Promise<{ ok: true; key: any } | { ok: false; error: string }> {
+    try {
+      const result = await this.evolution.sendButtons(instanceId, target, campaign);
+      return { ok: true, key: (result as any)?.key };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return { ok: false, error: msg };

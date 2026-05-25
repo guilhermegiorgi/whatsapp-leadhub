@@ -94,7 +94,12 @@ export async function evolutionFetch<T extends JsonValue = JsonValue>(
   return data as T;
 }
 
-/** Normalize a phone-like string to digits-only (Evolution accepts DDI+DDD+number). */
+/** Normalize phone-like string. Strips non-digits from prefix but preserves @ suffix for groups/JIDs. */
 export function normalizePhone(input: string): string {
+  const at = input.indexOf("@");
+  if (at >= 0) {
+    const prefix = input.slice(0, at).replace(/\D+/g, "");
+    return prefix + input.slice(at);
+  }
   return input.replace(/\D+/g, "");
 }

@@ -55,6 +55,8 @@ export interface D1Message {
   type: string;
   timestamp: string;
   raw_message?: string;
+  participant_jid?: string;
+  sender_name?: string;
 }
 
 export interface D1Prompt {
@@ -131,6 +133,124 @@ export class DatabaseService {
     return unique.length > 0 ? unique : fallback;
   }
 
+  private async ensureLidMappingsTable() {
+    await this.db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS lid_mappings (
+          lid_key TEXT NOT NULL,
+          instance_id TEXT NOT NULL,
+          phone_jid TEXT NOT NULL,
+          display_name TEXT,
+          updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (lid_key, instance_id)
+        )`,
+      )
+      .bind()
+      .run();
+  }
+
+  async upsertLidMappings(
+    instanceId: string,
+    mappings: Array<{ lidKey: string; phoneJid: string; displayName?: string | null }>,
+  ) {
+    if (!mappings.length) return;
+    await this.ensureLidMappingsTable();
+    const stmt = this.db.prepare(
+      `INSERT INTO lid_mappings (lid_key, instance_id, phone_jid, display_name)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(lid_key, instance_id) DO UPDATE SET
+         phone_jid = excluded.phone_jid,
+         display_name = COALESCE(excluded.display_name, lid_mappings.display_name),
+         updated_at = CURRENT_TIMESTAMP`,
+    );
+    await this.db.batch(
+      mappings.map((m) => stmt.bind(m.lidKey, instanceId, m.phoneJid, m.displayName ?? null)),
+    );
+  }
+
+  /** lid_key → phone JID (@s.whatsapp.net) for inbox / findMessages resolution */
+  async getLidPhoneMapByInstance(instanceId: string): Promise<Record<string, string>> {
+    await this.ensureLidMappingsTable();
+    const { results } = await this.db
+      .prepare(`SELECT lid_key, phone_jid FROM lid_mappings WHERE instance_id = ?`)
+      .bind(instanceId)
+      .all<{ lid_key: string; phone_jid: string }>();
+
+    const out: Record<string, string> = {};
+    for (const row of results) {
+      if (!row.phone_jid) continue;
+      out[row.lid_key] = row.phone_jid;
+      const numeric = row.lid_key.split("@")[0]?.replace(/\D/g, "");
+      if (numeric) {
+        out[numeric] = row.phone_jid;
+        out[`${numeric}@lid`] = row.phone_jid;
+      }
+    }
+    return out;
+  }
+
+  async resolveCanonicalChatJid(instanceId: string, jid: string): Promise<string> {
+    if (!jid.includes("@lid")) return jid;
+    const map = await this.getLidPhoneMapByInstance(instanceId);
+    for (const key of [jid, jid.split("@")[0], `${jid.split("@")[0]}@lid`]) {
+      if (map[key]) return map[key];
+    }
+    return jid;
+  }
+
+  /** Conversas 1:1 e grupos persistidos — fallback quando Evolution findChats omite chats */
+  async getInboxChatsFromDb(instanceId: string) {
+    const { results } = await this.db
+      .prepare(
+        `SELECT c.jid, c.name, c.type, c.status, c.updated_at,
+          (SELECT content FROM messages m WHERE m.contact_id = c.jid ORDER BY m.timestamp DESC LIMIT 1) AS last_content,
+          (SELECT timestamp FROM messages m WHERE m.contact_id = c.jid ORDER BY m.timestamp DESC LIMIT 1) AS last_timestamp,
+          (SELECT from_me FROM messages m WHERE m.contact_id = c.jid ORDER BY m.timestamp DESC LIMIT 1) AS last_from_me
+         FROM contacts c
+         WHERE c.instance_id = ?
+           AND c.jid NOT LIKE '%@lid'
+           AND c.jid NOT LIKE '%@broadcast'
+         ORDER BY COALESCE(last_timestamp, c.updated_at) DESC`,
+      )
+      .bind(instanceId)
+      .all<{
+        jid: string;
+        name?: string;
+        type?: string;
+        status?: string;
+        updated_at?: string;
+        last_content?: string;
+        last_timestamp?: string;
+        last_from_me?: number;
+      }>();
+    return results;
+  }
+
+  /** lid_key (numeric or @lid) → display label for @mentions in message text */
+  async getLidLabelsByInstance(instanceId: string): Promise<Record<string, string>> {
+    await this.ensureLidMappingsTable();
+    const { results } = await this.db
+      .prepare(
+        `SELECT lm.lid_key, lm.phone_jid,
+                COALESCE(NULLIF(TRIM(lm.display_name), ''), NULLIF(TRIM(c.name), ''), lm.phone_jid) AS label
+         FROM lid_mappings lm
+         LEFT JOIN contacts c ON c.jid = lm.phone_jid AND c.instance_id = lm.instance_id
+         WHERE lm.instance_id = ?`,
+      )
+      .bind(instanceId)
+      .all<{ lid_key: string; phone_jid: string; label: string }>();
+
+    const out: Record<string, string> = {};
+    for (const row of results) {
+      const label = (row.label || "").trim();
+      if (!label) continue;
+      out[row.lid_key] = label;
+      const numeric = row.lid_key.split("@")[0]?.replace(/\D/g, "");
+      if (numeric) out[numeric] = label;
+    }
+    return out;
+  }
+
   private async ensureAppSettingsTable() {
     await this.db
       .prepare(
@@ -140,6 +260,7 @@ export class DatabaseService {
           updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )`,
       )
+      .bind()
       .run();
   }
 
@@ -439,8 +560,8 @@ export class DatabaseService {
     return this.db
       .prepare(
         `
-      INSERT INTO messages (id, contact_id, from_me, content, type, raw_message, timestamp)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (id, contact_id, from_me, content, type, raw_message, timestamp, participant_jid, sender_name)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO NOTHING
     `,
       )
@@ -452,6 +573,8 @@ export class DatabaseService {
         msg.type ?? "text",
         msg.raw_message ?? null,
         msg.timestamp ?? new Date().toISOString(),
+        msg.participant_jid ?? null,
+        msg.sender_name ?? null,
       )
       .run();
   }
@@ -668,21 +791,26 @@ export class DatabaseService {
     const hasScopes = await this.supportsPromptScopes();
     if (hasScopes) return true;
     try {
-      await this.db.prepare("ALTER TABLE prompts_library ADD COLUMN scope_instance_id TEXT").run();
+      await this.db
+        .prepare("ALTER TABLE prompts_library ADD COLUMN scope_instance_id TEXT")
+        .bind()
+        .run();
     } catch {}
     try {
-      await this.db.prepare("ALTER TABLE prompts_library ADD COLUMN scope_tag TEXT").run();
+      await this.db.prepare("ALTER TABLE prompts_library ADD COLUMN scope_tag TEXT").bind().run();
     } catch {}
     try {
       await this.db
         .prepare(
           "CREATE INDEX IF NOT EXISTS idx_prompts_scope_instance ON prompts_library(scope_instance_id)",
         )
+        .bind()
         .run();
     } catch {}
     try {
       await this.db
         .prepare("CREATE INDEX IF NOT EXISTS idx_prompts_scope_tag ON prompts_library(scope_tag)")
+        .bind()
         .run();
     } catch {}
     try {
@@ -690,6 +818,7 @@ export class DatabaseService {
         .prepare(
           "CREATE INDEX IF NOT EXISTS idx_prompts_scope_instance_tag ON prompts_library(scope_instance_id, scope_tag)",
         )
+        .bind()
         .run();
     } catch {}
 

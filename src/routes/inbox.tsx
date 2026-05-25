@@ -3,13 +3,25 @@ import { useServerFn } from "@tanstack/react-start";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   sendText,
+  sendMedia,
+  sendList,
+  sendButton,
+  sendCarousel as sendCarouselEvo,
+  sendReaction,
+  deleteMessage,
   findChats,
-  findMessages,
+  findMessages as findMessagesEvo,
   listInstances,
   checkIsWhatsapp,
   markMessageAsRead,
   getMediaData,
 } from "@/lib/evolution.functions";
+import {
+  isLidJid,
+  resolveChatJid,
+  resolveMentionsInText,
+  resolveParticipantDisplayName,
+} from "@/lib/whatsapp-jid";
 import { getActiveInstance } from "@/components/evolution/InstancesPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
@@ -44,6 +56,11 @@ import {
   Download,
   ChevronDown,
   Funnel,
+  LayoutGrid,
+  Image,
+  List,
+  Hand,
+  Star,
 } from "lucide-react";
 import { TextSmall, TextMono } from "@/components/Typography";
 import { Button } from "@/components/ui/button";
@@ -72,6 +89,9 @@ import {
   getContact,
   updateContact,
   getLeadsLite,
+  getLidLabels,
+  getInboxChatsFromDb,
+  getLidPhoneMap,
   getInstances,
   getPrompts,
   requalifyLead,
@@ -134,6 +154,28 @@ function normalizeChatJid(jid: string): string {
   let n = jid.split("@")[0].replace(/\D/g, "");
   if (n.startsWith("55") && n.length > 11) n = n.substring(2);
   return n;
+}
+
+/** Nome salvo no DB só com dígitos / igual ao JID — precisa enriquecer pela Evolution */
+function isPlaceholderContactName(name?: string, jid?: string): boolean {
+  if (!name?.trim()) return true;
+  const n = name.trim();
+  if (jid && n === jid.split("@")[0]) return true;
+  return /^[\d@.\-]+$/.test(n) && n.length >= 6;
+}
+
+/** Evolution findChats: subject do grupo vem em pushName quando name é null */
+function resolveGroupSubjectFromEvoChat(c: any): string | undefined {
+  const subject = (c.name ?? c.subject ?? c.groupMetadata?.subject ?? c.pushName) as
+    | string
+    | undefined;
+  return subject?.trim() || undefined;
+}
+
+function lastMessageTimestamp(c: { lastMessage?: any; updatedAt?: any; updated_at?: any }): string | undefined {
+  const ts = c.lastMessage?.messageTimestamp ?? c.updatedAt ?? c.updated_at;
+  if (ts == null) return undefined;
+  return typeof ts === "number" ? new Date(ts < 1e12 ? ts * 1000 : ts).toISOString() : String(ts);
 }
 function initialsFrom(name?: string, jid?: string): string {
   const src = (name || jidToPhone(jid || "") || "?").trim();
@@ -266,7 +308,10 @@ function InboxPage() {
   const [quickFilterCategories, setQuickFilterCategories] = useState<string[] | null>(null);
 
   const findChatsFn = useServerFn(findChats);
+  const findMessagesEvoFn = useServerFn(findMessagesEvo);
   const getLeadsLiteFn = useServerFn(getLeadsLite);
+  const getInboxChatsFromDbFn = useServerFn(getInboxChatsFromDb);
+  const getLidPhoneMapFn = useServerFn(getLidPhoneMap);
   const getInstancesFn = useServerFn(getInstances);
   const listInstancesFn = useServerFn(listInstances);
   const getConversationCategorySettingsFn = useServerFn(getConversationCategorySettings);
@@ -344,13 +389,28 @@ function InboxPage() {
     setSelectedJid(null);
   }, [instance, realInstanceNames]);
 
+  // Troca de instância: limpa filtro salvo (evita ficar preso em "só grupos")
+  useEffect(() => {
+    setQuickFilterCategories(null);
+    if (instance && typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(getQuickFilterStorageKey(instance));
+      } catch {
+        // ignore
+      }
+    }
+  }, [instance]);
+
   const chatsQ = useQuery({
     queryKey: ["evo", "chats", instance],
     queryFn: async () => {
-      const [evoData, localLeads] = await Promise.all([
+      const [evoData, localLeads, dbChats, lidPhoneMap] = await Promise.all([
         findChatsFn({ data: { instanceName: instance! } }),
         getLeadsLiteFn({ data: { instanceId: instance ?? undefined } }),
+        getInboxChatsFromDbFn({ data: { instanceId: instance! } }),
+        getLidPhoneMapFn({ data: { instanceId: instance! } }),
       ]);
+      const lidToPhone = (lidPhoneMap ?? {}) as Record<string, string>;
 
       const evoArr: any[] = Array.isArray(evoData) ? evoData : ((evoData as any)?.chats ?? []);
       const evoMap = new Map<string, Chat>();
@@ -364,8 +424,11 @@ function InboxPage() {
         }
       >();
 
+      const normalizeContactName = (n?: string) =>
+        (n || "").trim().toLowerCase().replace(/\s+/g, " ");
+
       (localLeads as any[]).forEach((l) => {
-        if (typeof l.jid === "string" && l.jid.endsWith("@lid")) return;
+        if (typeof l.jid === "string" && isLidJid(l.jid)) return;
         leadsByNorm.set(normalizeChatJid(l.jid), {
           status: l.status,
           name: l.name,
@@ -374,28 +437,132 @@ function InboxPage() {
         });
       });
 
-      // 1. Process Evolution Chats
-      evoArr.forEach((c: any) => {
+      const upsertChat = (norm: string, chat: Chat) => {
+        evoMap.set(norm, chat);
+      };
+
+      const dbFallbackByNorm = new Map<
+        string,
+        { lastMessage?: Chat["lastMessage"]; updatedAt?: string }
+      >();
+
+      // Índice Evolution: última mensagem / preview por JID (fonte mais atual)
+      const evoPreviewByNorm = new Map<
+        string,
+        {
+          lastMessage?: Chat["lastMessage"];
+          updatedAt?: string;
+          unreadCount?: number;
+          profilePicUrl?: string | null;
+          groupSubject?: string;
+          lastSenderName?: string;
+        }
+      >();
+
+      for (const c of evoArr) {
         const rawJid = c.remoteJid ?? c.id ?? c.jid;
-        const altJid = c?.lastMessage?.key?.remoteJidAlt ?? c?.remoteJidAlt;
-        const rawIsLid = typeof rawJid === "string" && rawJid.endsWith("@lid");
-        const jid = rawIsLid ? altJid : rawJid;
-        if (rawIsLid && !altJid) return;
-        if (!jid) return;
+        const { jid: resolvedJid, unresolvedLid } = resolveChatJid(c, lidToPhone);
+        const jid = resolvedJid ?? (unresolvedLid && typeof rawJid === "string" ? rawJid : null);
+        if (!jid || !c.lastMessage) continue;
         const norm = normalizeChatJid(jid);
         const isGroup = jid.endsWith("@g.us");
+        const unreadRaw = c.unreadCount ?? c.unreadMessages ?? c.unread ?? c.countUnread ?? 0;
+        const unreadNum =
+          typeof unreadRaw === "number"
+            ? unreadRaw
+            : typeof unreadRaw === "string"
+              ? Number(unreadRaw)
+              : 0;
+        evoPreviewByNorm.set(norm, {
+          lastMessage: c.lastMessage,
+          updatedAt: lastMessageTimestamp(c),
+          unreadCount: Number.isFinite(unreadNum) && unreadNum > 0 ? unreadNum : 0,
+          profilePicUrl: c.profilePicUrl ?? c.profilePictureUrl ?? null,
+          groupSubject: isGroup ? resolveGroupSubjectFromEvoChat(c) : undefined,
+          lastSenderName:
+            isGroup && c.lastMessage?.key?.fromMe === false
+              ? c.lastMessage.pushName
+              : undefined,
+        });
+      }
 
+      // 1. Base canônica: contatos do DB (identidade — preview vem da Evolution)
+      (dbChats as any[]).forEach((row) => {
+        if (!row?.jid || isLidJid(row.jid)) return;
+        const norm = normalizeChatJid(row.jid);
+        const isGroup = row.jid.endsWith("@g.us");
+        const dbName = isPlaceholderContactName(row.name, row.jid) ? undefined : row.name;
+        if (row.last_content) {
+          dbFallbackByNorm.set(norm, {
+            lastMessage: {
+              message: { conversation: row.last_content },
+              key: { fromMe: row.last_from_me === 1 },
+              messageTimestamp: row.last_timestamp,
+            },
+            updatedAt: row.last_timestamp || row.updated_at,
+          });
+        }
+        upsertChat(norm, {
+          remoteJid: row.jid,
+          pushName: dbName,
+          unreadCount: 0,
+          isGroup,
+          groupName: isGroup ? dbName : undefined,
+          leadCategory: normalizeLeadCategory(row.type || (isGroup ? "group" : "lead")),
+          leadStatus: row.status ?? "novo",
+          updatedAt: row.last_timestamp || row.updated_at,
+        });
+      });
+
+      // 2. Leads locais sem conversa no DB ainda
+      localLeads.forEach((l: any) => {
+        if (typeof l.jid === "string" && isLidJid(l.jid)) return;
+        const norm = normalizeChatJid(l.jid);
+        const isGroup = l.jid.endsWith("@g.us");
+        if (evoMap.has(norm)) {
+          const chat = evoMap.get(norm)!;
+          if (!chat.isGroup && l.name) chat.pushName = l.name;
+          if (l.status) chat.leadStatus = l.status;
+          if ((l as any).category) {
+            chat.leadCategory = normalizeLeadCategory((l as any).category);
+          }
+          return;
+        }
+        upsertChat(norm, {
+          remoteJid: l.jid,
+          pushName: l.name,
+          unreadCount: 0,
+          isGroup,
+          groupName: isGroup ? l.name : undefined,
+          leadCategory: normalizeLeadCategory(
+            (l as any).category || (isGroup ? "group" : "lead"),
+          ),
+          leadStatus: l.status ?? "novo",
+          updatedAt: l.updated_at,
+        });
+      });
+
+      // Índice nome → chat com JID de telefone (para fundir LID duplicado)
+      const nameToPhoneNorm = new Map<string, string>();
+      for (const [norm, chat] of evoMap) {
+        if (chat.isGroup || isLidJid(chat.remoteJid) || !chat.pushName) continue;
+        const key = normalizeContactName(chat.pushName);
+        if (key) nameToPhoneNorm.set(key, norm);
+      }
+
+      // 3. Evolution: enriquece ou adiciona (última msg, unread, foto)
+      evoArr.forEach((c: any) => {
+        const rawJid = c.remoteJid ?? c.id ?? c.jid;
+        const { jid: resolvedJid, unresolvedLid } = resolveChatJid(c, lidToPhone);
+        const jid = resolvedJid ?? (unresolvedLid && typeof rawJid === "string" ? rawJid : null);
+        if (!jid) return;
+        // LID sem mapeamento: ainda listado por pushName (sem log em massa no console)
+        const isGroup = jid.endsWith("@g.us");
         let pName: string | undefined;
         let lastSenderName: string | undefined;
 
         if (isGroup) {
-          // For groups: name is ALWAYS the group subject (c.name), NOT pushName
-          // pushName for groups = name of the last sender
-          pName = c.name;
-          // capture last sender name from pushName or lastMessage.pushName
-          if (c.pushName) {
-            lastSenderName = c.pushName;
-          }
+          pName = resolveGroupSubjectFromEvoChat(c);
           if (c.lastMessage && !c.lastMessage.key?.fromMe && c.lastMessage.pushName) {
             lastSenderName = c.lastMessage.pushName;
           }
@@ -407,6 +574,34 @@ function InboxPage() {
           }
         }
 
+        // LID sem telefone: se já temos o mesmo contato pelo nome no DB, reutiliza o JID de telefone
+        if (isLidJid(jid) && pName) {
+          const phoneNorm = nameToPhoneNorm.get(normalizeContactName(pName));
+          if (phoneNorm) {
+            const existing = evoMap.get(phoneNorm)!;
+            if (c.lastMessage) existing.lastMessage = c.lastMessage;
+            const unreadRaw = c.unreadCount ?? c.unreadMessages ?? c.unread ?? c.countUnread ?? 0;
+            const unreadNum =
+              typeof unreadRaw === "number"
+                ? unreadRaw
+                : typeof unreadRaw === "string"
+                  ? Number(unreadRaw)
+                  : 0;
+            if (Number.isFinite(unreadNum) && unreadNum > 0) {
+              existing.unreadCount = unreadNum;
+            }
+            if (c.profilePicUrl ?? c.profilePictureUrl) {
+              existing.profilePicUrl = c.profilePicUrl ?? c.profilePictureUrl ?? null;
+            }
+            if (c.updatedAt ?? c.updated_at) {
+              existing.updatedAt = c.updatedAt ?? c.updated_at;
+            }
+            return;
+          }
+        }
+
+        const norm = normalizeChatJid(jid);
+
         const unreadRaw = c.unreadCount ?? c.unreadMessages ?? c.unread ?? c.countUnread ?? 0;
         const unreadNum =
           typeof unreadRaw === "number"
@@ -415,7 +610,26 @@ function InboxPage() {
               ? Number(unreadRaw)
               : 0;
 
-        evoMap.set(norm, {
+        const existing = evoMap.get(norm);
+        if (existing) {
+          if (isGroup && pName) {
+            existing.groupName = pName;
+            existing.pushName = pName;
+          } else if (pName && isPlaceholderContactName(existing.pushName, existing.remoteJid)) {
+            existing.pushName = pName;
+          }
+          if (c.lastMessage) existing.lastMessage = c.lastMessage;
+          if (Number.isFinite(unreadNum) && unreadNum > 0) existing.unreadCount = unreadNum;
+          if (c.profilePicUrl ?? c.profilePictureUrl) {
+            existing.profilePicUrl = c.profilePicUrl ?? c.profilePictureUrl ?? null;
+          }
+          const evoUpdated = lastMessageTimestamp(c);
+          if (evoUpdated) existing.updatedAt = evoUpdated;
+          if (isGroup && lastSenderName) existing.lastSenderName = lastSenderName;
+          return;
+        }
+
+        upsertChat(norm, {
           remoteJid: jid,
           pushName: pName,
           profilePicUrl: c.profilePicUrl ?? c.profilePictureUrl ?? null,
@@ -430,45 +644,87 @@ function InboxPage() {
         });
       });
 
-      // 2. Merge with Local Leads
-      localLeads.forEach((l: any) => {
-        if (typeof l.jid === "string" && l.jid.endsWith("@lid")) return;
-        const norm = normalizeChatJid(l.jid);
-        if (evoMap.has(norm)) {
-          // Enhance existing chat with local name if missing or if it's just the phone number
-          const chat = evoMap.get(norm)!;
-          if (!chat.isGroup) {
-            if (
-              !chat.pushName ||
-              chat.pushName.includes("@") ||
-              chat.pushName === "Você" ||
-              /^\d+$/.test(chat.pushName)
-            ) {
-              chat.pushName = l.name;
-            }
+      // Remove LID órfão quando já existe o mesmo contato por telefone/nome
+      for (const [norm, chat] of [...evoMap.entries()]) {
+        if (!isLidJid(chat.remoteJid) || !chat.pushName) continue;
+        const phoneNorm = nameToPhoneNorm.get(normalizeContactName(chat.pushName));
+        if (phoneNorm && phoneNorm !== norm) evoMap.delete(norm);
+      }
+
+      // Aplica preview da Evolution em todos os chats (última msg sempre da API quando existir)
+      for (const [norm, chat] of evoMap.entries()) {
+        const fresh = evoPreviewByNorm.get(norm);
+        if (fresh) {
+          if (fresh.lastMessage) chat.lastMessage = fresh.lastMessage;
+          if (fresh.updatedAt) chat.updatedAt = fresh.updatedAt;
+          if (fresh.unreadCount && fresh.unreadCount > 0) chat.unreadCount = fresh.unreadCount;
+          if (fresh.profilePicUrl) chat.profilePicUrl = fresh.profilePicUrl;
+          if (chat.isGroup && fresh.groupSubject) {
+            chat.groupName = fresh.groupSubject;
+            chat.pushName = fresh.groupSubject;
           }
-          if (l.status) {
-            chat.leadStatus = l.status;
+          if (fresh.lastSenderName) chat.lastSenderName = fresh.lastSenderName;
+        } else if (!chat.lastMessage) {
+          const fb = dbFallbackByNorm.get(norm);
+          if (fb?.lastMessage) {
+            chat.lastMessage = fb.lastMessage;
+            if (fb.updatedAt) chat.updatedAt = fb.updatedAt;
           }
-          if ((l as any).category) {
-            chat.leadCategory = normalizeLeadCategory((l as any).category);
-          }
-        } else {
-          // Add as a new "Local" chat
-          evoMap.set(norm, {
-            remoteJid: l.jid,
-            pushName: l.name,
-            unreadCount: 0,
-            leadCategory: normalizeLeadCategory(
-              (l as any).category || (l.jid.endsWith("@g.us") ? "group" : "lead"),
-            ),
-            leadStatus: l.status ?? "novo",
-            updatedAt: l.updated_at,
-          });
         }
+      }
+
+      // Contatos 1:1 ainda sem preview: busca última msg na Evolution (leads antigos fora do findChats)
+      const stale1to1 = [...evoMap.values()].filter(
+        (c) =>
+          !c.isGroup &&
+          !isLidJid(c.remoteJid) &&
+          !extractText(c.lastMessage?.message),
+      );
+      const toRefresh = stale1to1.slice(0, 12);
+      if (toRefresh.length > 0) {
+        await Promise.all(
+          toRefresh.map(async (chat) => {
+            try {
+              const msgs = await findMessagesEvoFn({
+                data: { instanceName: instance!, remoteJid: chat.remoteJid, limit: 5 },
+              });
+              const arr = Array.isArray(msgs) ? msgs : [];
+              const latest = arr[arr.length - 1];
+              if (!latest) return;
+              const norm = normalizeChatJid(chat.remoteJid);
+              const existing = evoMap.get(norm);
+              if (!existing) return;
+              const text =
+                latest.content ||
+                latest.message?.conversation ||
+                latest.message?.extendedTextMessage?.text ||
+                "";
+              existing.lastMessage = {
+                message: latest.message ?? { conversation: text },
+                key: latest.raw_message?.key ?? {
+                  id: latest.id,
+                  fromMe: latest.from_me === 1,
+                  remoteJid: chat.remoteJid,
+                },
+                messageTimestamp: latest.timestamp,
+              };
+              if (latest.timestamp) existing.updatedAt = latest.timestamp;
+            } catch {
+              // ignore per-chat failures
+            }
+          }),
+        );
+      }
+
+      const seenRemoteJids = new Set<string>();
+      const merged = Array.from(evoMap.values()).filter((chat) => {
+        const id = chat.remoteJid || "";
+        if (!id || seenRemoteJids.has(id)) return false;
+        seenRemoteJids.add(id);
+        return true;
       });
 
-      return Array.from(evoMap.values()).sort((a, b) => {
+      return merged.sort((a, b) => {
         const da = new Date(a.updatedAt || 0).getTime();
         const db = new Date(b.updatedAt || 0).getTime();
         return db - da;
@@ -686,7 +942,7 @@ function InboxPage() {
                     Filtro de categoria
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />
-                  {availableQuickFilterCategories.map((cat) => {
+                  {availableQuickFilterCategories.map((cat, catIdx) => {
                     const current =
                       quickFilterCategories && quickFilterCategories.length > 0
                         ? quickFilterCategories
@@ -694,7 +950,7 @@ function InboxPage() {
                     const checked = current.includes(cat);
                     return (
                       <DropdownMenuCheckboxItem
-                        key={cat}
+                        key={`filter-${cat}-${catIdx}`}
                         checked={checked}
                         onCheckedChange={(v) => toggleQuickFilterCategory(cat, Boolean(v))}
                         className="text-[11px] font-semibold"
@@ -732,15 +988,41 @@ function InboxPage() {
             />
           </div>
 
+          {quickFilterActive && (
+            <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-primary/25 bg-primary/5">
+              <TextSmall className="text-[10px] text-primary">
+                Filtro ativo:{" "}
+                {Array.from(effectiveVisibleCategories)
+                  .map((c) => getLeadCategoryLabel(c))
+                  .join(", ")}
+              </TextSmall>
+              <button
+                type="button"
+                onClick={() => setQuickFilterCategories(null)}
+                className="text-[10px] font-semibold text-primary hover:underline"
+              >
+                Mostrar todas
+              </button>
+            </div>
+          )}
+
+          {!chatsQ.isLoading && chats.length > 0 && (
+            <TextMono className="text-[9px] opacity-40 px-1">
+              {chats.filter((c) => !c.isGroup).length} contatos ·{" "}
+              {chats.filter((c) => c.isGroup).length} grupos
+              {filtered.length !== chats.length ? ` · ${filtered.length} visíveis` : ""}
+            </TextMono>
+          )}
+
           {/* Instance filter pills */}
           {realInstanceNames.length > 1 && (
             <div className="flex gap-1.5 flex-wrap">
-              {realInstanceNames.map((instName) => {
+              {realInstanceNames.map((instName, instIdx) => {
                 const isActive = instName === instance;
                 const alias = aliasMap[instName] ?? instName;
                 return (
                   <button
-                    key={instName}
+                    key={`${instName || "instance"}-${instIdx}`}
                     onClick={() => {
                       setActiveInstance(instName);
                       setSelectedJid(null);
@@ -792,7 +1074,7 @@ function InboxPage() {
             const lastMessageDisplay =
               c.isGroup && c.lastSenderName ? `${c.lastSenderName}: ${last || "—"}` : last || "—";
             return (
-              <li key={c.remoteJid}>
+              <li key={`${instance}:${normalizeChatJid(c.remoteJid)}:${c.remoteJid}`}>
                 <button
                   onClick={() => setSelectedJid(c.remoteJid)}
                   className={cn(
@@ -888,6 +1170,7 @@ function InboxPage() {
                 instance={instance}
                 chat={selected}
                 onToggleInsights={() => setShowInsights(!showInsights)}
+                onChatChange={(jid) => setSelectedJid(jid)}
               />
             </div>
             {showInsights && (
@@ -1006,11 +1289,17 @@ function ContactDetailsPanel({
   const aiEnabled = contact.ai_enabled === 1;
   // For groups: use groupName (stable), for individuals: use saved name or pushName
   const isGroup = jid.endsWith("@g.us");
+  const contactName = (contact as any).name;
+  const isNameGeneric =
+    !contactName ||
+    /^\d+$/.test(contactName.replace(/\D/g, "")) ||
+    contactName === jid ||
+    contactName === jid.split("@")[0];
   const name = isGroup
     ? chat.groupName || chat.pushName || "Grupo"
-    : (contact as any).name || chat.pushName || formatPhone(jid);
+    : (isNameGeneric ? chat.pushName : contactName) || chat.pushName || formatPhone(jid);
   const initials = initialsFrom(
-    isGroup ? chat.groupName || chat.pushName : (contact as any).name || chat.pushName,
+    isGroup ? chat.groupName || chat.pushName : (isNameGeneric ? chat.pushName : contactName) || chat.pushName,
     jid,
   );
   const baseCategory = isGroup ? "group" : "lead";
@@ -1037,7 +1326,8 @@ function ContactDetailsPanel({
       city: metadata.city || "",
       source: metadata.source || "",
     });
-    setNameDraft((contact as any).name || chat.pushName || "");
+    const displayNameForDraft = (isNameGeneric ? chat.pushName : contactName) || chat.pushName;
+    setNameDraft(displayNameForDraft || "");
   }, [contact.metadata, (contact as any).name, chat.pushName, jid]);
 
   // Data from metadata (editable)
@@ -1122,7 +1412,8 @@ function ContactDetailsPanel({
   };
 
   const handleCancelEditName = () => {
-    setNameDraft((contact as any).name || chat.pushName || "");
+    const displayNameForDraft = (isNameGeneric ? chat.pushName : contactName) || chat.pushName;
+    setNameDraft(displayNameForDraft || "");
     setIsEditingName(false);
   };
 
@@ -1363,9 +1654,9 @@ function ContactDetailsPanel({
                 align="center"
                 className="min-w-[150px] bg-card border-border/20"
               >
-                {categoryOptions.map((cat) => (
+                {categoryOptions.map((cat, catIdx) => (
                   <DropdownMenuItem
-                    key={cat}
+                    key={`contact-cat-${cat}-${catIdx}`}
                     onClick={() => handleCategoryChange(cat)}
                     className="text-[10px] font-black uppercase tracking-widest"
                   >
@@ -1477,9 +1768,9 @@ function ContactDetailsPanel({
           <TagIcon className="size-3" /> Segmentação
         </TextSmall>
         <div className="flex flex-wrap gap-2">
-          {tags.map((t) => (
+          {tags.map((t, tagIdx) => (
             <button
-              key={t}
+              key={`tag-${t}-${tagIdx}`}
               onClick={() => handleRemoveTag(t)}
               disabled={isUpdating}
               className="px-2.5 py-1 text-[10px] font-black uppercase tracking-widest rounded-lg border border-primary/30 bg-primary/5 text-primary hover:bg-primary/10 transition-all flex items-center gap-1"
@@ -1788,7 +2079,58 @@ function formatWhatsAppMarkdown(text: string) {
     .replace(/~([^~]+)~/g, "<del>$1</del>")
     .replace(/```([^`]*)```/g, "<code class='bg-black/10 px-1 rounded'>$1</code>")
     .replace(/\n/g, "<br/>");
+  html = html.replace(
+    /https?:\/\/[^\s<"']+/g,
+    (url) => `<a href="${url}" target="_blank" rel="noopener noreferrer" class="underline underline-offset-2 decoration-1 hover:opacity-80">${url}</a>`,
+  );
   return html;
+}
+
+function LinkPreview({ msg }: { msg: any }) {
+  const ext = msg.raw_message?.message?.extendedTextMessage;
+  if (!ext?.canonicalUrl && !ext?.matchedText) return null;
+
+  const url = ext.canonicalUrl || ext.matchedText || "";
+  const title = ext.title || "";
+  const description = ext.description || "";
+  const rawThumb = ext.jpegThumbnail;
+
+  let thumbSrc = "";
+  if (rawThumb) {
+    if (typeof rawThumb === "string") {
+      thumbSrc = `data:image/jpeg;base64,${rawThumb.replace(/^data:image\/\w+;base64,/, "")}`;
+    } else if (rawThumb?.data && Array.isArray(rawThumb.data)) {
+      const uint8 = new Uint8Array(rawThumb.data);
+      const binary = uint8.reduce((acc, b) => acc + String.fromCharCode(b), "");
+      thumbSrc = `data:image/jpeg;base64,${btoa(binary)}`;
+    }
+  }
+
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="mt-2 block border border-border/20 rounded-xl overflow-hidden hover:bg-accent/30 transition-colors"
+    >
+      {thumbSrc && (
+        <div className="w-full h-36 bg-muted">
+          <img src={thumbSrc} alt="" className="w-full h-full object-cover" loading="lazy" />
+        </div>
+      )}
+      <div className="p-3 space-y-1">
+        {title && (
+          <div className="text-[13px] font-semibold leading-snug line-clamp-2">{title}</div>
+        )}
+        {description && (
+          <div className="text-[11px] leading-relaxed text-muted-foreground line-clamp-3">
+            {description}
+          </div>
+        )}
+        <div className="text-[10px] text-muted-foreground/50 truncate pt-0.5">{url}</div>
+      </div>
+    </a>
+  );
 }
 
 function MediaBubble({ instance, msg }: { instance: string; msg: any }) {
@@ -2011,12 +2353,14 @@ function ChatPane({
   instance,
   chat,
   onToggleInsights,
+  onChatChange,
 }: {
   instance: string;
   chat: Chat;
   onToggleInsights: () => void;
+  onChatChange?: (jid: string) => void;
 }) {
-  const findMessagesFn = useServerFn(findMessages);
+  const findMessagesFn = useServerFn(findMessagesEvo);
   const markReadFn = useServerFn(markMessageAsRead);
   const getPromptsFn = useServerFn(getPrompts);
   const getContactFn = useServerFn(getContact);
@@ -2027,6 +2371,32 @@ function ChatPane({
   const [promptMode, setPromptMode] = useState<"default" | "saved" | "custom">("default");
   const [selectedPromptId, setSelectedPromptId] = useState("");
   const [customPrompt, setCustomPrompt] = useState("");
+  const [contextMenuMsg, setContextMenuMsg] = useState<string | null>(null);
+  const [replyTarget, setReplyTarget] = useState<any | null>(null);
+  const [starredMsgIds, setStarredMsgIds] = useState<Set<string>>(new Set());
+  const sendReactionFn = useServerFn(sendReaction);
+  const deleteMsgFn = useServerFn(deleteMessage);
+  const getLidLabelsFn = useServerFn(getLidLabels);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const lidLabelsQ = useQuery({
+    queryKey: ["lid-labels", instance],
+    queryFn: () => getLidLabelsFn({ data: { instanceId: instance } }),
+    enabled: !!instance && !!chat.isGroup,
+    staleTime: 30000,
+  });
+  const lidLabels = (lidLabelsQ.data ?? {}) as Record<string, string>;
+
+  useEffect(() => {
+    if (!contextMenuMsg) return;
+    const handler = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setContextMenuMsg(null);
+      }
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, [contextMenuMsg]);
 
   const messagesQ = useQuery({
     queryKey: ["evo", "messages", instance, chat.remoteJid],
@@ -2298,94 +2668,284 @@ function ChatPane({
             </TextSmall>
           </div>
         )}
-        {messages.map((m) => {
-          const isMe = m.from_me === 1 || m.from_me === true;
-          let text = m.content || "";
+        {(() => {
+          const reactionsByTarget = new Map<string, any[]>();
+          const nonReactions = messages.filter((m) => {
+            const react = m.raw_message?.message?.reactionMessage;
+            if (react?.key?.id) {
+              const arr = reactionsByTarget.get(react.key.id) || [];
+              arr.push({
+                emoji: react.text || "❤️",
+                fromMe: m.from_me === 1 || m.from_me === true,
+                senderName:
+                  resolveParticipantDisplayName(
+                    m.sender_name,
+                    m.participant_jid,
+                    m.raw_message?.key,
+                    lidLabels,
+                  ) || "",
+                timestamp: m.timestamp,
+              });
+              reactionsByTarget.set(react.key.id, arr);
+              return false;
+            }
+            return true;
+          });
 
-          const t = (m.type || "").toLowerCase();
-          // Detect all media types including extended forms
-          const isMedia =
-            t.includes("audio") ||
-            t.includes("image") ||
-            t.includes("video") ||
-            t.includes("document") ||
-            t.includes("sticker") ||
-            t.includes("media") ||
-            t.includes("ptt") ||
-            t.includes("voice") ||
-            // Check raw_message.message for media types
-            (m.raw_message?.message &&
-              (m.raw_message.message.imageMessage ||
-                m.raw_message.message.audioMessage ||
-                m.raw_message.message.videoMessage ||
-                m.raw_message.message.documentMessage ||
-                m.raw_message.message.stickerMessage ||
-                m.raw_message.message.pttMessage)) ||
-            // Check raw_message.base64 (Evolution API webhookBase64=true)
-            (m.raw_message?.base64 &&
-              (m.raw_message.base64.type === "image" ||
-                m.raw_message.base64.type === "audio" ||
-                m.raw_message.base64.type === "video" ||
-                m.raw_message.base64.type === "document" ||
-                m.raw_message.base64.type === "sticker" ||
-                m.raw_message.base64.mimetype?.startsWith("image/") ||
-                m.raw_message.base64.mimetype?.startsWith("audio/") ||
-                m.raw_message.base64.mimetype?.startsWith("video/"))) ||
-            // Check raw_message.message.base64 (Evolution API webhookBase64=true for individual messages)
-            (m.raw_message?.message?.base64 &&
-              (m.raw_message.message.base64.type === "image" ||
-                m.raw_message.message.base64.type === "audio" ||
-                m.raw_message.message.base64.type === "video" ||
-                m.raw_message.message.base64.type === "document" ||
-                m.raw_message.message.base64.type === "sticker" ||
-                m.raw_message.message.base64.mimetype?.startsWith("image/") ||
-                m.raw_message.message.base64.mimetype?.startsWith("audio/") ||
-                m.raw_message.message.base64.mimetype?.startsWith("video/")));
+          return nonReactions.map((m) => {
+            const isMe = m.from_me === 1 || m.from_me === true;
+            let text = m.content || "";
+            if (text && chat.isGroup && Object.keys(lidLabels).length > 0) {
+              text = resolveMentionsInText(text, lidLabels);
+            }
+            const msgKeyId = m.raw_message?.key?.id;
+            const reactions = msgKeyId ? reactionsByTarget.get(msgKeyId) : undefined;
 
-          if (!text && !isMedia && m.type) {
-            if (t.includes("sticker")) text = "👾 Figurinha";
-            else if (t.includes("reaction")) text = "❤️ Reação";
-            else text = "";
-          }
+            const t = (m.type || "").toLowerCase();
+            const isMedia =
+              t.includes("audio") ||
+              t.includes("image") ||
+              t.includes("video") ||
+              t.includes("document") ||
+              t.includes("sticker") ||
+              t.includes("media") ||
+              t.includes("ptt") ||
+              t.includes("voice") ||
+              (m.raw_message?.message &&
+                (m.raw_message.message.imageMessage ||
+                  m.raw_message.message.audioMessage ||
+                  m.raw_message.message.videoMessage ||
+                  m.raw_message.message.documentMessage ||
+                  m.raw_message.message.stickerMessage ||
+                  m.raw_message.message.pttMessage)) ||
+              (m.raw_message?.base64 &&
+                (m.raw_message.base64.type === "image" ||
+                  m.raw_message.base64.type === "audio" ||
+                  m.raw_message.base64.type === "video" ||
+                  m.raw_message.base64.type === "document" ||
+                  m.raw_message.base64.type === "sticker" ||
+                  m.raw_message.base64.mimetype?.startsWith("image/") ||
+                  m.raw_message.base64.mimetype?.startsWith("audio/") ||
+                  m.raw_message.base64.mimetype?.startsWith("video/"))) ||
+              (m.raw_message?.message?.base64 &&
+                (m.raw_message.message.base64.type === "image" ||
+                  m.raw_message.message.base64.type === "audio" ||
+                  m.raw_message.message.base64.type === "video" ||
+                  m.raw_message.message.base64.type === "document" ||
+                  m.raw_message.message.base64.type === "sticker" ||
+                  m.raw_message.message.base64.mimetype?.startsWith("image/") ||
+                  m.raw_message.message.base64.mimetype?.startsWith("audio/") ||
+                  m.raw_message.message.base64.mimetype?.startsWith("video/")));
 
-          const time = formatTime(new Date(m.timestamp));
-          return (
-            <div key={m.id} className={cn("flex", isMe ? "justify-end" : "justify-start")}>
-              <div className={cn("flex flex-col max-w-[80%]", isMe ? "items-end" : "items-start")}>
-                <div
-                  className={cn(
-                    "px-4 py-2.5 rounded-[18px] text-[14px] leading-snug shadow-sm overflow-hidden",
-                    isMe
-                      ? "bg-primary text-primary-foreground rounded-tr-none font-medium"
-                      : "bg-muted border border-border/10 text-foreground rounded-tl-none",
-                  )}
-                >
-                  {isMedia ? (
-                    <MediaBubble instance={instance} msg={m} />
-                  ) : text ? (
+            if (!text && !isMedia && m.type) {
+              if (t.includes("sticker")) text = "👾 Figurinha";
+              else text = "";
+            }
+
+            const time = formatTime(new Date(m.timestamp));
+            const isMenuOpen = contextMenuMsg === m.id;
+            const origKey = m.raw_message?.key;
+            const msgKey: any = origKey || { id: m.id, remoteJid: chat.remoteJid, fromMe: isMe };
+            if (!origKey && m.participant_jid) msgKey.participant = m.participant_jid;
+            const isStarred = starredMsgIds.has(m.id);
+            const senderJid = m.participant_jid?.endsWith("@lid")
+              ? (m.raw_message?.key?.participantAlt || m.participant_jid)
+              : m.participant_jid;
+
+            const REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
+            const reactKey = m.id || `msg-${m.timestamp}-${Math.random().toString(36).slice(2, 8)}`;
+            return (
+              <div
+                key={reactKey}
+                className={cn("flex", isMe ? "justify-end" : "justify-start")}
+              >
+                <div className={cn("flex flex-col max-w-[80%]", isMe ? "items-end" : "items-start")}>
+                  <div className="relative">
+                    {isMenuOpen && (
+                      <div
+                        ref={menuRef}
+                        data-msg-context
+                        className={cn(
+                          "absolute -top-14 flex flex-col gap-1 px-2 py-2 rounded-xl bg-background border border-border/20 shadow-xl z-20 min-w-[200px]",
+                          isMe ? "right-0" : "left-0",
+                        )}
+                      >
+                        <div className="flex items-center gap-0.5 px-1 pb-1.5 justify-center">
+                          {REACTIONS.map((emoji) => (
+                            <button
+                              key={emoji}
+                              type="button"
+                              className="text-lg hover:scale-125 transition-transform active:scale-90 px-1"
+                              onClick={() => {
+                                sendReactionFn({
+                                  data: {
+                                    instanceName: instance,
+                                    key: msgKey,
+                                    reaction: emoji,
+                                  },
+                                });
+                                setContextMenuMsg(null);
+                              }}
+                            >
+                              {emoji}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="h-px bg-border/20 mx-1" />
+                        <button
+                          type="button"
+                          className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
+                          onClick={() => {
+                            setReplyTarget(m);
+                            setContextMenuMsg(null);
+                          }}
+                        >
+                          <MessageSquare className="size-3.5" strokeWidth={1.8} />
+                          Responder
+                        </button>
+                        {chat.isGroup && !isMe && senderJid && (
+                          <button
+                            type="button"
+                            className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
+                            onClick={() => {
+                              const phone = senderJid.split("@")[0];
+                              onChatChange?.(phoneToJid(phone));
+                              setContextMenuMsg(null);
+                            }}
+                          >
+                            <Users2 className="size-3.5" strokeWidth={1.8} />
+                            Mensagem privada
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
+                          onClick={() => {
+                            navigator.clipboard.writeText(text);
+                            setContextMenuMsg(null);
+                          }}
+                        >
+                          <FileText className="size-3.5" strokeWidth={1.8} />
+                          Copiar texto
+                        </button>
+                        {isMedia && (
+                          <button
+                            type="button"
+                            className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left"
+                            onClick={() => {
+                              toast.info("Clique na mídia para fazer download");
+                              setContextMenuMsg(null);
+                            }}
+                          >
+                            <Download className="size-3.5" strokeWidth={1.8} />
+                            Download
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={cn(
+                            "flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-accent transition-colors text-left",
+                            isStarred && "text-amber-500",
+                          )}
+                          onClick={() => {
+                            setStarredMsgIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(m.id)) next.delete(m.id);
+                              else next.add(m.id);
+                              return next;
+                            });
+                            setContextMenuMsg(null);
+                          }}
+                        >
+                          <Star className={cn("size-3.5", isStarred && "fill-amber-500")} strokeWidth={1.8} />
+                          {isStarred ? "Desfavoritar" : "Favoritar"}
+                        </button>
+                        <div className="h-px bg-border/20 mx-1" />
+                        {isMe && (
+                          <button
+                            type="button"
+                            className="flex items-center gap-2.5 px-3 py-1.5 text-[12px] rounded-lg hover:bg-destructive/10 transition-colors text-left text-destructive"
+                            onClick={() => {
+                              deleteMsgFn({
+                                data: { instanceName: instance, key: msgKey },
+                              });
+                              setContextMenuMsg(null);
+                            }}
+                          >
+                            <Trash2 className="size-3.5" strokeWidth={1.8} />
+                            Apagar
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <div
-                      className="whitespace-pre-wrap break-words [&>strong]:font-bold [&>em]:italic [&>del]:line-through [&>code]:font-mono [&>code]:text-[12px]"
-                      dangerouslySetInnerHTML={{ __html: formatWhatsAppMarkdown(text) || "—" }}
-                    />
-                  ) : (
-                    <div className="p-2 opacity-50 italic text-[11px]">Mensagem não disponível</div>
-                  )}
-                </div>
-                <div
-                  className={cn(
-                    "flex items-center gap-1.5 mt-1 px-1 opacity-50",
-                    isMe ? "flex-row" : "flex-row-reverse",
-                  )}
-                >
-                  <TextMono className="text-[9px] font-bold uppercase tracking-widest">
-                    {time}
-                  </TextMono>
-                  {isMe && <CheckCheck className="size-2.5 text-primary" strokeWidth={3} />}
+                      className={cn(
+                        "px-4 py-2.5 rounded-[18px] text-[14px] leading-snug shadow-sm overflow-hidden cursor-pointer select-none",
+                        isMe
+                          ? "bg-primary text-primary-foreground rounded-tr-none font-medium"
+                          : "bg-muted border border-border/10 text-foreground rounded-tl-none",
+                        isStarred && "ring-1 ring-amber-400/40",
+                      )}
+                      onClick={() => setContextMenuMsg(isMenuOpen ? null : m.id)}
+                    >
+                      {chat.isGroup && !isMe && (m.sender_name || m.participant_jid) && (
+                        <div className="text-[11px] font-semibold text-primary/80 mb-0.5 truncate">
+                          {resolveParticipantDisplayName(
+                            m.sender_name,
+                            m.participant_jid,
+                            m.raw_message?.key,
+                            lidLabels,
+                          )}
+                        </div>
+                      )}
+                      {isMedia ? (
+                        <MediaBubble instance={instance} msg={m} />
+                      ) : text ? (
+                        <div
+                          className="whitespace-pre-wrap break-words [&>strong]:font-bold [&>em]:italic [&>del]:line-through [&>code]:font-mono [&>code]:text-[12px]"
+                          dangerouslySetInnerHTML={{ __html: formatWhatsAppMarkdown(text) || "—" }}
+                        />
+                      ) : (
+                        <div className="p-2 opacity-50 italic text-[11px]">Mensagem não disponível</div>
+                      )}
+                      <LinkPreview msg={m} />
+                    </div>
+                    {reactions && reactions.length > 0 && (
+                      <div
+                        className={cn(
+                          "absolute -bottom-2 flex gap-0.5",
+                          isMe ? "-left-1" : "-right-1",
+                        )}
+                      >
+                        {reactions.map((r, ri) => (
+                          <div
+                            key={ri}
+                            className="flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-background border border-border/20 text-[11px] shadow-sm"
+                            title={r.fromMe ? "Você" : r.senderName}
+                          >
+                            <span>{r.emoji}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div
+                    className={cn(
+                      "flex items-center gap-1.5 mt-2 px-1 opacity-50",
+                      isMe ? "flex-row" : "flex-row-reverse",
+                    )}
+                  >
+                    <TextMono className="text-[9px] font-bold uppercase tracking-widest">
+                      {time}
+                    </TextMono>
+                    {isMe && <CheckCheck className="size-2.5 text-primary" strokeWidth={3} />}
+                  </div>
                 </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          });
+        })()}
         {!messagesQ.isLoading && messages.length === 0 && (
           <div className="text-center py-12 opacity-50">
             <TextSmall className="text-[11px]">Nenhuma mensagem ainda</TextSmall>
@@ -2400,8 +2960,342 @@ function ChatPane({
           qc.invalidateQueries({ queryKey: ["evo", "messages", instance, chat.remoteJid] });
           qc.invalidateQueries({ queryKey: ["evo", "chats", instance] });
         }}
+        replyTarget={replyTarget}
+        onClearReply={() => setReplyTarget(null)}
       />
     </>
+  );
+}
+
+/* ======================== Interactive Message Dialogs ======================== */
+
+function MediaDialog({
+  open,
+  onOpenChange,
+  instance,
+  jid,
+  onSent,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  instance: string;
+  jid: string;
+  onSent: () => void;
+}) {
+  const [imageUrl, setImageUrl] = useState("");
+  const [caption, setCaption] = useState("");
+  const sendMediaFn = useServerFn(sendMedia);
+  const mut = useMutation({
+    mutationFn: () =>
+      sendMediaFn({
+        data: {
+          instanceName: instance,
+          number: jidToPhone(jid),
+          mediatype: "image",
+          mimetype: "image/jpeg",
+          media: imageUrl,
+          caption: caption || undefined,
+        },
+      }),
+    onSuccess: () => {
+      toast.success("Imagem enviada");
+      setImageUrl("");
+      setCaption("");
+      onOpenChange(false);
+      onSent();
+    },
+    onError: (e) => toast.error((e as Error).message),
+  });
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Enviar imagem</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3">
+          <Input
+            placeholder="URL da imagem..."
+            value={imageUrl}
+            onChange={(e) => setImageUrl(e.target.value)}
+          />
+          <Input
+            placeholder="Legenda (opcional)"
+            value={caption}
+            onChange={(e) => setCaption(e.target.value)}
+          />
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Cancelar
+          </Button>
+          <Button onClick={() => mut.mutate()} disabled={!imageUrl || mut.isPending}>
+            {mut.isPending ? <Loader2 className="size-4 animate-spin" /> : "Enviar"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ListDialog({
+  open,
+  onOpenChange,
+  instance,
+  jid,
+  onSent,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  instance: string;
+  jid: string;
+  onSent: () => void;
+}) {
+  const [title, setTitle] = useState("Cardápio");
+  const [desc, setDesc] = useState("Escolha uma opção");
+  const [btnText, setBtnText] = useState("Ver opções");
+  const [footerText, setFooterText] = useState("");
+  const [sectionsRaw, setSectionsRaw] = useState(
+    '[{"title":"Seção","rows":[{"title":"Item","description":"Descrição","rowId":"item1"}]}]',
+  );
+  const sendListFn = useServerFn(sendList);
+  const mut = useMutation({
+    mutationFn: () => {
+      const sections = JSON.parse(sectionsRaw);
+      return sendListFn({
+        data: {
+          instanceName: instance,
+          number: jidToPhone(jid),
+          title,
+          description: desc,
+          buttonText: btnText,
+          footerText: footerText || undefined,
+          sections,
+        },
+      });
+    },
+    onSuccess: () => {
+      toast.success("Lista enviada");
+      onOpenChange(false);
+      onSent();
+    },
+    onError: (e) => toast.error((e as Error).message),
+  });
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Enviar lista interativa</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3 max-h-[60vh] overflow-y-auto">
+          <Input placeholder="Título" value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Input placeholder="Descrição" value={desc} onChange={(e) => setDesc(e.target.value)} />
+          <Input
+            placeholder="Texto do botão"
+            value={btnText}
+            onChange={(e) => setBtnText(e.target.value)}
+          />
+          <Input
+            placeholder="Rodapé (opcional)"
+            value={footerText}
+            onChange={(e) => setFooterText(e.target.value)}
+          />
+          <div>
+            <label className="text-[11px] text-muted-foreground mb-1 block">
+              Seções (JSON)
+            </label>
+            <textarea
+              value={sectionsRaw}
+              onChange={(e) => setSectionsRaw(e.target.value)}
+              rows={6}
+              className="w-full bg-muted border border-border/10 rounded-lg px-3 py-2 text-[12px] font-mono"
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Cancelar
+          </Button>
+          <Button onClick={() => mut.mutate()} disabled={mut.isPending}>
+            {mut.isPending ? <Loader2 className="size-4 animate-spin" /> : "Enviar"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ButtonDialog({
+  open,
+  onOpenChange,
+  instance,
+  jid,
+  onSent,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  instance: string;
+  jid: string;
+  onSent: () => void;
+}) {
+  const [title, setTitle] = useState("Oferta");
+  const [desc, setDesc] = useState("Confira abaixo");
+  const [footer, setFooter] = useState("");
+  const [buttonsRaw, setButtonsRaw] = useState(
+    '[{"type":"reply","displayText":"Sim","id":"sim"},{"type":"url","displayText":"Site","url":"https://exemplo.com"}]',
+  );
+  const sendBtnFn = useServerFn(sendButton);
+  const mut = useMutation({
+    mutationFn: () => {
+      const buttons = JSON.parse(buttonsRaw);
+      return sendBtnFn({
+        data: {
+          instanceName: instance,
+          number: jidToPhone(jid),
+          title,
+          description: desc,
+          footer: footer || undefined,
+          buttons,
+        },
+      });
+    },
+    onSuccess: () => {
+      toast.success("Botões enviados");
+      onOpenChange(false);
+      onSent();
+    },
+    onError: (e) => toast.error((e as Error).message),
+  });
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Enviar botões interativos</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3 max-h-[60vh] overflow-y-auto">
+          <Input placeholder="Título" value={title} onChange={(e) => setTitle(e.target.value)} />
+          <Input
+            placeholder="Descrição"
+            value={desc}
+            onChange={(e) => setDesc(e.target.value)}
+          />
+          <Input
+            placeholder="Rodapé (opcional)"
+            value={footer}
+            onChange={(e) => setFooter(e.target.value)}
+          />
+          <div>
+            <label className="text-[11px] text-muted-foreground mb-1 block">
+              Botões (JSON) — tipos: reply, url, call, pix
+            </label>
+            <textarea
+              value={buttonsRaw}
+              onChange={(e) => setButtonsRaw(e.target.value)}
+              rows={6}
+              className="w-full bg-muted border border-border/10 rounded-lg px-3 py-2 text-[12px] font-mono"
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Cancelar
+          </Button>
+          <Button onClick={() => mut.mutate()} disabled={mut.isPending}>
+            {mut.isPending ? <Loader2 className="size-4 animate-spin" /> : "Enviar"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function CatalogDialog({
+  open,
+  onOpenChange,
+  instance,
+  jid,
+  onSent,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  instance: string;
+  jid: string;
+  onSent: () => void;
+}) {
+  const [body, setBody] = useState("Produtos em destaque");
+  const [cardsRaw, setCardsRaw] = useState(
+    JSON.stringify(
+      [
+        {
+          body: "Produto 1\nCategoria Exemplo | SKU 12345",
+          footer: "R$ 99,90",
+          imageUrl: "https://picsum.photos/seed/prod1/600/400",
+          url: "https://exemplo.com/produto1",
+        },
+        {
+          body: "Produto 2\nCategoria Exemplo | SKU 67890",
+          footer: "R$ 149,90",
+          imageUrl: "https://picsum.photos/seed/prod2/600/400",
+          url: "https://exemplo.com/produto2",
+        },
+      ],
+      null,
+      2,
+    ),
+  );
+  const sendCarouselFn = useServerFn(sendCarouselEvo);
+  const mut = useMutation({
+    mutationFn: () => {
+      const cards = JSON.parse(cardsRaw);
+      return sendCarouselFn({
+        data: {
+          instanceName: instance,
+          number: jidToPhone(jid),
+          body,
+          cards,
+        },
+      });
+    },
+    onSuccess: () => {
+      toast.success("Catálogo enviado");
+      onOpenChange(false);
+      onSent();
+    },
+    onError: (e) => toast.error((e as Error).message),
+  });
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Enviar catálogo (carrossel)</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3 max-h-[60vh] overflow-y-auto">
+          <Input
+            placeholder="Mensagem principal"
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+          />
+          <div>
+            <label className="text-[11px] text-muted-foreground mb-1 block">
+              Cards (JSON) — body, footer, imageUrl, url
+            </label>
+            <textarea
+              value={cardsRaw}
+              onChange={(e) => setCardsRaw(e.target.value)}
+              rows={8}
+              className="w-full bg-muted border border-border/10 rounded-lg px-3 py-2 text-[12px] font-mono"
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            Cancelar
+          </Button>
+          <Button onClick={() => mut.mutate()} disabled={mut.isPending}>
+            {mut.isPending ? <Loader2 className="size-4 animate-spin" /> : "Enviar"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -2411,20 +3305,41 @@ function ChatComposer({
   instance,
   jid,
   onSent,
+  replyTarget,
+  onClearReply,
 }: {
   instance: string;
   jid: string;
   onSent: () => void;
+  replyTarget?: any;
+  onClearReply?: () => void;
 }) {
   const [text, setText] = useState("");
+  const [showMenu, setShowMenu] = useState(false);
+  const [mediaOpen, setMediaOpen] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
+  const [buttonOpen, setButtonOpen] = useState(false);
+  const [catalogOpen, setCatalogOpen] = useState(false);
   const sendTextFn = useServerFn(sendText);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   const sendMut = useMutation({
-    mutationFn: async (body: string) =>
-      sendTextFn({ data: { instanceName: instance, number: jidToPhone(jid), text: body } }),
+    mutationFn: async (body: string) => {
+      const target = jid.endsWith("@g.us") ? jid : jidToPhone(jid);
+      const payload: any = { instanceName: instance, number: target, text: body };
+      if (replyTarget) {
+        const quotedText = (replyTarget.content || "").slice(0, 200);
+        payload.quoted = {
+          key: { id: replyTarget.id },
+          message: { conversation: quotedText },
+        };
+      }
+      return sendTextFn({ data: payload });
+    },
     onSuccess: () => {
       setText("");
+      onClearReply?.();
       onSent();
     },
     onError: (e) => toast.error((e as Error).message),
@@ -2437,6 +3352,23 @@ function ChatComposer({
     }
   }, [text]);
 
+  useEffect(() => {
+    function handleClick(e: MouseEvent) {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setShowMenu(false);
+      }
+    }
+    if (showMenu) document.addEventListener("mousedown", handleClick);
+    return () => document.removeEventListener("mousedown", handleClick);
+  }, [showMenu]);
+
+  const menuActions = [
+    { icon: Image, label: "Imagem", onClick: () => { setShowMenu(false); setMediaOpen(true); } },
+    { icon: List, label: "Lista", onClick: () => { setShowMenu(false); setListOpen(true); } },
+    { icon: Hand, label: "Botões", onClick: () => { setShowMenu(false); setButtonOpen(true); } },
+    { icon: LayoutGrid, label: "Catálogo", onClick: () => { setShowMenu(false); setCatalogOpen(true); } },
+  ];
+
   function handleSend() {
     const body = text.trim();
     if (!body || sendMut.isPending) return;
@@ -2445,7 +3377,31 @@ function ChatComposer({
 
   return (
     <div className="border-t border-border/10 p-4 md:p-6 bg-void/80 backdrop-blur-xl relative z-20 mt-auto">
+      <MediaDialog open={mediaOpen} onOpenChange={setMediaOpen} instance={instance} jid={jid} onSent={onSent} />
+      <ListDialog open={listOpen} onOpenChange={setListOpen} instance={instance} jid={jid} onSent={onSent} />
+      <ButtonDialog open={buttonOpen} onOpenChange={setButtonOpen} instance={instance} jid={jid} onSent={onSent} />
+      <CatalogDialog open={catalogOpen} onOpenChange={setCatalogOpen} instance={instance} jid={jid} onSent={onSent} />
       <div className="max-w-3xl mx-auto">
+        {replyTarget && (
+          <div className="flex items-center gap-2 px-3 py-2 mb-1 rounded-xl bg-accent/50 border border-border/10 text-[12px]">
+            <div className="w-0.5 h-8 rounded-full bg-primary/50 shrink-0" />
+            <div className="flex-1 min-w-0">
+              <div className="font-semibold text-primary/80 text-[11px]">
+                {replyTarget.from_me ? "Você" : replyTarget.sender_name || "Respondendo"}
+              </div>
+              <div className="truncate text-muted-foreground">
+                {(replyTarget.content || "").slice(0, 120)}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onClearReply}
+              className="size-6 rounded-full grid place-items-center hover:bg-background transition-colors shrink-0"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
         <div className="border border-border/10 rounded-2xl bg-muted p-1 transition-all focus-within:border-primary/30 shadow-2xl">
           <textarea
             ref={textareaRef}
@@ -2462,21 +3418,28 @@ function ChatComposer({
             }}
           />
           <div className="flex items-center justify-between px-2 pb-1">
-            <div className="flex items-center gap-0.5">
+            <div className="flex items-center gap-0.5 relative" ref={menuRef}>
               <button
-                disabled
-                className="size-8 rounded-lg grid place-items-center text-muted-foreground/40 hover:text-foreground hover:bg-white/5 transition-all disabled:opacity-40"
-                title="Em breve"
+                onClick={() => setShowMenu(!showMenu)}
+                className="size-8 rounded-lg grid place-items-center text-muted-foreground/60 hover:text-foreground hover:bg-white/5 transition-all"
+                title="Anexar"
               >
-                <Smile className="size-4" />
+                <Plus className="size-4" />
               </button>
-              <button
-                disabled
-                className="size-8 rounded-lg grid place-items-center text-muted-foreground/40 hover:text-foreground hover:bg-white/5 transition-all disabled:opacity-40"
-                title="Em breve"
-              >
-                <Paperclip className="size-4" />
-              </button>
+              {showMenu && (
+                <div className="absolute bottom-full left-0 mb-2 bg-popover border border-border/10 rounded-xl shadow-2xl p-1.5 min-w-[160px] animate-in fade-in slide-in-from-bottom-2">
+                  {menuActions.map((a) => (
+                    <button
+                      key={a.label}
+                      onClick={a.onClick}
+                      className="w-full flex items-center gap-3 px-3 py-2 rounded-lg text-[13px] text-foreground/80 hover:bg-accent transition-all"
+                    >
+                      <a.icon className="size-4 text-muted-foreground" />
+                      {a.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <button
               disabled={!text.trim() || sendMut.isPending}

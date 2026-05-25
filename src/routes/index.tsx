@@ -16,6 +16,7 @@ import { HeadingHero, HeadingSub, TextSmall, TextMono } from "@/components/Typog
 import { ResendCard } from "@/components/ResendCard";
 import { Button } from "@/components/ui/button";
 import { getLeads, getAnalyticsMetrics, getInstances } from "@/lib/server-functions";
+import { isLidJid } from "@/lib/whatsapp-jid";
 import { getInstanceAccent, getInstanceIdList } from "@/lib/utils/instance-accent";
 import { useMemo } from "react";
 
@@ -87,7 +88,7 @@ function Dashboard() {
         (l) =>
           typeof l.jid === "string" &&
           !l.jid.endsWith("@g.us") &&
-          !l.jid.endsWith("@lid") &&
+          !isLidJid(l.jid) &&
           !l.jid.includes("@broadcast"),
       )
       .sort((a, b) => new Date(b.updated_at || 0).getTime() - new Date(a.updated_at || 0).getTime())

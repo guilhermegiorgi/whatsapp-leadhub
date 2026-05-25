@@ -1,7 +1,12 @@
 import { createServerFn } from "@tanstack/react-start";
 import { DatabaseService } from "./services/db.service";
 import { AIService } from "./services/ai.service";
-import { DispatchService, type DispatchType } from "./services/dispatch.service";
+import {
+  DispatchService,
+  type DispatchType,
+  type CatalogCard,
+  type CampaignData,
+} from "./services/dispatch.service";
 import { EvolutionService } from "./services/evolution.service";
 import { DEFAULT_CONVERSATION_CATEGORIES } from "./defaults/conversation-categories";
 
@@ -34,6 +39,57 @@ export const getLeads = createServerFn({ method: "GET" }).handler(async ({ conte
     return [];
   }
 });
+
+export const getInboxChatsFromDb = createServerFn({ method: "GET" })
+  .inputValidator((data: { instanceId: string } | undefined) => data)
+  .handler(async ({ data, context }) => {
+    try {
+      if (!data?.instanceId) return [];
+      const ctx = context as any;
+      const env = ctx?.cloudflare?.env || ctx?.env || (globalThis as any).env || process.env;
+      const dbInstance = env?.DB || (globalThis as any).DB || env?.ggailabs_leadflow;
+      if (!dbInstance) return [];
+      const db = new DatabaseService(dbInstance);
+      return db.getInboxChatsFromDb(data.instanceId);
+    } catch (error: any) {
+      console.error("Error in getInboxChatsFromDb:", error.message);
+      return [];
+    }
+  });
+
+export const getLidPhoneMap = createServerFn({ method: "GET" })
+  .inputValidator((data: { instanceId: string } | undefined) => data)
+  .handler(async ({ data, context }) => {
+    try {
+      if (!data?.instanceId) return {};
+      const ctx = context as any;
+      const env = ctx?.cloudflare?.env || ctx?.env || (globalThis as any).env || process.env;
+      const dbInstance = env?.DB || (globalThis as any).DB || env?.ggailabs_leadflow;
+      if (!dbInstance) return {};
+      const db = new DatabaseService(dbInstance);
+      return db.getLidPhoneMapByInstance(data.instanceId);
+    } catch (error: any) {
+      console.error("Error in getLidPhoneMap:", error.message);
+      return {};
+    }
+  });
+
+export const getLidLabels = createServerFn({ method: "GET" })
+  .inputValidator((data: { instanceId: string } | undefined) => data)
+  .handler(async ({ data, context }) => {
+    try {
+      if (!data?.instanceId) return {};
+      const ctx = context as any;
+      const env = ctx?.cloudflare?.env || ctx?.env || (globalThis as any).env || process.env;
+      const dbInstance = env?.DB || (globalThis as any).DB || env?.ggailabs_leadflow;
+      if (!dbInstance) return {};
+      const db = new DatabaseService(dbInstance);
+      return db.getLidLabelsByInstance(data.instanceId);
+    } catch (error: any) {
+      console.error("Error in getLidLabels:", error.message);
+      return {};
+    }
+  });
 
 export const getLeadsLite = createServerFn({ method: "GET" })
   .inputValidator((data: { instanceId?: string } | undefined) => data)
@@ -680,6 +736,64 @@ export const dispatchLead = createServerFn({ method: "POST" })
       });
 
       return { ok: true, target: result.target };
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: msg };
+    }
+  });
+
+export const sendCatalog = createServerFn({ method: "POST" })
+  .inputValidator(
+    (data: { instanceId: string; target: string; body: string; cards: CatalogCard[] }) => data,
+  )
+  .handler(async ({ data, context }) => {
+    try {
+      const ctx = context as any;
+      const env = ctx?.cloudflare?.env || ctx?.env || (globalThis as any).env || process.env;
+      const evolutionUrl =
+        (env as Record<string, string>)?.EVOLUTION_API_URL ||
+        (env as Record<string, string>)?.EVOLUTION_API_BASE_URL ||
+        "";
+      const evolutionKey =
+        (env as Record<string, string>)?.EVOLUTION_API_KEY ||
+        (env as Record<string, string>)?.EVOLUTION_API_GLOBAL_KEY ||
+        "";
+
+      const evolution = new EvolutionService(evolutionUrl, evolutionKey);
+      const result = await evolution.sendCarousel(data.instanceId, data.target, {
+        body: data.body,
+        cards: data.cards.map((c) => ({
+          body: c.body,
+          footer: c.footer,
+          imageUrl: c.imageUrl,
+          buttons: [{ type: "url" as const, displayText: "Ver detalhes", url: c.url }],
+        })),
+      });
+      return { ok: true, key: (result as any)?.key };
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: msg };
+    }
+  });
+
+export const sendCampaign = createServerFn({ method: "POST" })
+  .inputValidator((data: { instanceId: string; target: string; campaign: CampaignData }) => data)
+  .handler(async ({ data, context }) => {
+    try {
+      const ctx = context as any;
+      const env = ctx?.cloudflare?.env || ctx?.env || (globalThis as any).env || process.env;
+      const evolutionUrl =
+        (env as Record<string, string>)?.EVOLUTION_API_URL ||
+        (env as Record<string, string>)?.EVOLUTION_API_BASE_URL ||
+        "";
+      const evolutionKey =
+        (env as Record<string, string>)?.EVOLUTION_API_KEY ||
+        (env as Record<string, string>)?.EVOLUTION_API_GLOBAL_KEY ||
+        "";
+
+      const evolution = new EvolutionService(evolutionUrl, evolutionKey);
+      const result = await evolution.sendButtons(data.instanceId, data.target, data.campaign);
+      return { ok: true, key: (result as any)?.key };
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error);
       return { ok: false, error: msg };
