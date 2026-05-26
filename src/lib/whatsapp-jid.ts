@@ -62,12 +62,17 @@ export function messageKeyBelongsToChat(
 
   if (!isGroup && candidates.some((j) => isGroupJid(j))) return false;
 
+  if (isGroup) {
+    const groupCandidates = candidates.filter((j) => isGroupJid(j));
+    if (groupCandidates.length > 0) {
+      return groupCandidates.some((j) => chatSet.has(ensureUserJid(j)));
+    }
+    // Inbound group msgs sometimes omit @g.us on key; trust the group chat row
+    return true;
+  }
+
   for (const c of candidates) {
     const ej = ensureUserJid(c);
-    if (isGroup) {
-      if (isGroupJid(ej) && chatSet.has(ej)) return true;
-      continue;
-    }
     if (isGroupJid(ej)) continue;
     for (const v of expandJidLookupVariants(ej)) {
       if (chatSet.has(v)) return true;
@@ -308,7 +313,13 @@ export function resolveChatJid(
   unresolvedLid: boolean;
 } {
   const rawJid = chat.remoteJid ?? chat.id ?? chat.jid ?? null;
+  if (rawJid && isGroupJid(rawJid)) {
+    return { jid: rawJid, unresolvedLid: false };
+  }
   const lastKey = chat.lastMessage?.key;
+  if (lastKey?.remoteJid && isGroupJid(lastKey.remoteJid)) {
+    return { jid: lastKey.remoteJid, unresolvedLid: false };
+  }
   const altJid =
     chat.remoteJidAlt ??
     lastKey?.remoteJidAlt ??
@@ -371,12 +382,20 @@ export function collectMessageQueryJids(
   add(opts?.remoteJidAlt);
 
   const key = opts?.lastMessageKey;
+  const queryAsGroup = isGroupJid(remoteJid);
+
   if (key) {
-    add(key.remoteJid);
-    add(key.remoteJidAlt);
-    add(key.senderPn);
-    add(resolveMessageKeyJid(key));
-    add(resolveParticipantJid(key));
+    if (queryAsGroup) {
+      if (isGroupJid(key.remoteJid)) add(key.remoteJid);
+      const resolved = resolveMessageKeyJid(key);
+      if (isGroupJid(resolved)) add(resolved);
+    } else {
+      add(key.remoteJid);
+      add(key.remoteJidAlt);
+      add(key.senderPn);
+      add(resolveMessageKeyJid(key));
+      add(resolveParticipantJid(key));
+    }
   }
 
   const { jid: resolved } = resolveChatJid(
@@ -425,18 +444,23 @@ export function collectWebhookStorageJids(key: WhatsAppKeyLike): string[] {
     if (!j || j.includes("@broadcast")) return;
     for (const v of expandJidLookupVariants(ensureUserJid(j))) set.add(v);
   };
-  add(resolveMessageKeyJid(key));
+  const resolved = resolveMessageKeyJid(key);
+  const groupJid = [key.remoteJid, resolved, key.remoteJidAlt].find((j) => isGroupJid(j));
+  if (groupJid) {
+    add(groupJid);
+    return [...set];
+  }
+  add(resolved);
   add(key.remoteJid);
   add(key.remoteJidAlt);
   add(key.senderPn);
-  add(key.participant);
-  add(key.participantAlt);
-  add(key.participantPn);
   return [...set];
 }
 
 export function pickCanonicalContactJid(jids: string[]): string | null {
-  const phone = jids.find((j) => j.endsWith("@s.whatsapp.net") && !isLidJid(j));
+  const group = jids.find((j) => isGroupJid(j));
+  if (group) return group;
+  const phone = jids.find((j) => isPhoneJid(j) && !isLidJid(j));
   if (phone) return phone;
   return jids.find((j) => !j.includes("@broadcast")) ?? null;
 }

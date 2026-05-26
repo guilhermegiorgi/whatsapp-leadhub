@@ -361,29 +361,36 @@ function resolveChatMessageQuery(
   );
 
   let remoteJid = ensureUserJid(chat.remoteJid);
-  if (!chat.isGroup && profileCanonicalJid && !isLidJid(profileCanonicalJid)) {
+  if (chat.isGroup) {
+    if (keyMatches && key) {
+      const groupFromKey = [key.remoteJid, resolveMessageKeyJid(key)].find((j) =>
+        j?.endsWith("@g.us"),
+      );
+      if (groupFromKey) remoteJid = ensureUserJid(groupFromKey);
+    }
+  } else if (profileCanonicalJid && !isLidJid(profileCanonicalJid)) {
     remoteJid = ensureUserJid(profileCanonicalJid);
   } else if (keyMatches && key) {
     const fromKey = resolveMessageKeyJid(key);
-    if (fromKey && !isLidJid(fromKey)) {
-      if (chat.isGroup && fromKey.endsWith("@g.us")) remoteJid = ensureUserJid(fromKey);
-      else if (!chat.isGroup && fromKey.endsWith("@s.whatsapp.net")) {
-        remoteJid = ensureUserJid(fromKey);
-      }
+    if (fromKey && !isLidJid(fromKey) && fromKey.endsWith("@s.whatsapp.net")) {
+      remoteJid = ensureUserJid(fromKey);
     }
   }
 
   const alt = new Set<string>();
   const addAlt = (j?: string | null) => {
     if (!j || j === remoteJid) return;
-    alt.add(ensureUserJid(j));
+    const ej = ensureUserJid(j);
+    if (chat.isGroup && !ej.endsWith("@g.us")) return;
+    if (!chat.isGroup && ej.endsWith("@g.us")) return;
+    alt.add(ej);
   };
   addAlt(chat.remoteJid);
   addAlt(chat.remoteJidAlt);
   if (keyMatches && key) {
     addAlt(key.remoteJid);
     addAlt(key.remoteJidAlt);
-    addAlt(key.senderPn as string | undefined);
+    if (!chat.isGroup) addAlt(key.senderPn as string | undefined);
   }
 
   return {
@@ -961,8 +968,12 @@ function InboxPage() {
         const { jid: resolvedJid, unresolvedLid } = resolveChatJid(c, lidToPhone);
         const jid = resolvedJid ?? (unresolvedLid && typeof rawJid === "string" ? rawJid : null);
         if (!jid) return;
-        // LID sem mapeamento: ainda listado por pushName (sem log em massa no console)
         const isGroup = jid.endsWith("@g.us");
+        const msgKeyRemote = c.lastMessage?.key?.remoteJid;
+        // Evolution às vezes duplica participante do grupo como chat 1:1
+        if (!isGroup && typeof msgKeyRemote === "string" && msgKeyRemote.endsWith("@g.us")) {
+          return;
+        }
         let pName: string | undefined;
         let lastSenderName: string | undefined;
 

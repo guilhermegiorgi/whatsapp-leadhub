@@ -153,6 +153,12 @@ describe("whatsapp-jid", () => {
     ).toBe("5565998024419@s.whatsapp.net");
   });
 
+  test("pickCanonicalContactJid prefers group over participant phone", () => {
+    expect(
+      pickCanonicalContactJid(["5511999887766@s.whatsapp.net", "120363418838154030@g.us"]),
+    ).toBe("120363418838154030@g.us");
+  });
+
   test("collectWebhookStorageJids includes BR variants from senderPn", () => {
     const jids = collectWebhookStorageJids({
       remoteJid: "123@lid",
