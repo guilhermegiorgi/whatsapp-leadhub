@@ -19,6 +19,8 @@ import {
 } from "@/lib/evolution.functions";
 import {
   isLidJid,
+  messageKeyBelongsToChat,
+  normalizeChatMergeKey,
   resolveChatJid,
   resolveMessageKeyJid,
   resolveMentionsInText,
@@ -216,11 +218,7 @@ async function readImageFileAsPayload(
     mediatype: isImage ? "image" : "document",
   };
 }
-function normalizeChatJid(jid: string): string {
-  let n = jid.split("@")[0].replace(/\D/g, "");
-  if (n.startsWith("55") && n.length > 11) n = n.substring(2);
-  return n;
-}
+const normalizeChatJid = normalizeChatMergeKey;
 
 /** Nome salvo no DB só com dígitos / igual ao JID — precisa enriquecer pela Evolution */
 function isPlaceholderContactName(name?: string, jid?: string): boolean {
@@ -355,14 +353,25 @@ function resolveChatMessageQuery(
   };
 } {
   const key = chat.lastMessage?.key;
-  const fromKey = key ? resolveMessageKeyJid(key) : null;
-  const keyRaw = key?.remoteJid;
+  const keyMatches = messageKeyBelongsToChat(
+    chat.remoteJid,
+    chat.remoteJidAlt,
+    !!chat.isGroup,
+    key,
+  );
 
   let remoteJid = ensureUserJid(chat.remoteJid);
-  if (fromKey) remoteJid = ensureUserJid(fromKey);
-  else if (profileCanonicalJid && !isLidJid(profileCanonicalJid)) {
+  if (!chat.isGroup && profileCanonicalJid && !isLidJid(profileCanonicalJid)) {
     remoteJid = ensureUserJid(profileCanonicalJid);
-  } else if (keyRaw && !isLidJid(keyRaw)) remoteJid = ensureUserJid(keyRaw);
+  } else if (keyMatches && key) {
+    const fromKey = resolveMessageKeyJid(key);
+    if (fromKey && !isLidJid(fromKey)) {
+      if (chat.isGroup && fromKey.endsWith("@g.us")) remoteJid = ensureUserJid(fromKey);
+      else if (!chat.isGroup && fromKey.endsWith("@s.whatsapp.net")) {
+        remoteJid = ensureUserJid(fromKey);
+      }
+    }
+  }
 
   const alt = new Set<string>();
   const addAlt = (j?: string | null) => {
@@ -371,20 +380,28 @@ function resolveChatMessageQuery(
   };
   addAlt(chat.remoteJid);
   addAlt(chat.remoteJidAlt);
-  addAlt(keyRaw);
-  addAlt(key?.remoteJidAlt);
-  addAlt(key?.senderPn as string | undefined);
+  if (keyMatches && key) {
+    addAlt(key.remoteJid);
+    addAlt(key.remoteJidAlt);
+    addAlt(key.senderPn as string | undefined);
+  }
 
   return {
     remoteJid,
     remoteJidAlt: [...alt][0],
-    lastMessageKey: key,
+    lastMessageKey: keyMatches ? key : undefined,
   };
 }
 
 function previewMessageRowFromChat(chat: Chat): any | null {
-  const text = extractText(chat.lastMessage?.message);
   const key = chat.lastMessage?.key;
+  if (
+    key &&
+    !messageKeyBelongsToChat(chat.remoteJid, chat.remoteJidAlt, !!chat.isGroup, key)
+  ) {
+    return null;
+  }
+  const text = extractText(chat.lastMessage?.message);
   if (!text && !key?.id) return null;
   const d = tsToDate(chat.lastMessage?.messageTimestamp ?? chat.updatedAt);
   return {
@@ -827,8 +844,18 @@ function InboxPage() {
         const { jid: resolvedJid, unresolvedLid } = resolveChatJid(c, lidToPhone);
         const jid = resolvedJid ?? (unresolvedLid && typeof rawJid === "string" ? rawJid : null);
         if (!jid || !c.lastMessage) continue;
-        const norm = normalizeChatJid(jid);
         const isGroup = jid.endsWith("@g.us");
+        if (
+          !messageKeyBelongsToChat(
+            jid,
+            typeof c.remoteJidAlt === "string" ? c.remoteJidAlt : null,
+            isGroup,
+            c.lastMessage.key,
+          )
+        ) {
+          continue;
+        }
+        const norm = normalizeChatJid(jid);
         const unreadRaw = c.unreadCount ?? c.unreadMessages ?? c.unread ?? c.countUnread ?? 0;
         const unreadNum =
           typeof unreadRaw === "number"
@@ -957,7 +984,17 @@ function InboxPage() {
           const phoneNorm = nameToPhoneNorm.get(normalizeContactName(pName));
           if (phoneNorm) {
             const existing = evoMap.get(phoneNorm)!;
-            if (c.lastMessage) existing.lastMessage = c.lastMessage;
+            if (
+              c.lastMessage &&
+              messageKeyBelongsToChat(
+                existing.remoteJid,
+                existing.remoteJidAlt,
+                !!existing.isGroup,
+                c.lastMessage.key,
+              )
+            ) {
+              existing.lastMessage = c.lastMessage;
+            }
             const unreadRaw = c.unreadCount ?? c.unreadMessages ?? c.unread ?? c.countUnread ?? 0;
             const unreadNum =
               typeof unreadRaw === "number"
@@ -996,7 +1033,17 @@ function InboxPage() {
           } else if (pName && isPlaceholderContactName(existing.pushName, existing.remoteJid)) {
             existing.pushName = pName;
           }
-          if (c.lastMessage) existing.lastMessage = c.lastMessage;
+          if (
+            c.lastMessage &&
+            messageKeyBelongsToChat(
+              existing.remoteJid,
+              existing.remoteJidAlt,
+              !!existing.isGroup,
+              c.lastMessage.key,
+            )
+          ) {
+            existing.lastMessage = c.lastMessage;
+          }
           if (Number.isFinite(unreadNum) && unreadNum > 0) existing.unreadCount = unreadNum;
           if (c.profilePicUrl ?? c.profilePictureUrl) {
             existing.profilePicUrl = c.profilePicUrl ?? c.profilePictureUrl ?? null;
@@ -1052,7 +1099,17 @@ function InboxPage() {
       for (const [norm, chat] of evoMap.entries()) {
         const fresh = evoPreviewByNorm.get(norm);
         if (fresh) {
-          if (fresh.lastMessage) chat.lastMessage = fresh.lastMessage;
+          if (
+            fresh.lastMessage &&
+            messageKeyBelongsToChat(
+              chat.remoteJid,
+              chat.remoteJidAlt,
+              !!chat.isGroup,
+              fresh.lastMessage.key,
+            )
+          ) {
+            chat.lastMessage = fresh.lastMessage;
+          }
           if (fresh.updatedAt) chat.updatedAt = fresh.updatedAt;
           if (fresh.unreadCount && fresh.unreadCount > 0) chat.unreadCount = fresh.unreadCount;
           if (fresh.profilePicUrl) chat.profilePicUrl = fresh.profilePicUrl;
@@ -1777,11 +1834,21 @@ function InboxPage() {
             const displayName = c.isGroup
               ? c.groupName || c.pushName || "Grupo"
               : c.pushName || formatPhone(c.remoteJid);
-            const last = extractText(c.lastMessage?.message);
+            const previewKeyOk =
+              !c.lastMessage?.key ||
+              messageKeyBelongsToChat(
+                c.remoteJid,
+                c.remoteJidAlt,
+                !!c.isGroup,
+                c.lastMessage.key,
+              );
+            const last = previewKeyOk ? extractText(c.lastMessage?.message) : "";
             const when = formatRelative(tsToDate(c.lastMessage?.messageTimestamp ?? c.updatedAt));
             // For groups: show sender name before message
             const lastMessageDisplay =
-              c.isGroup && c.lastSenderName ? `${c.lastSenderName}: ${last || "—"}` : last || "—";
+              c.isGroup && c.lastSenderName && previewKeyOk
+                ? `${c.lastSenderName}: ${last || "—"}`
+                : last || "—";
             return (
               <li key={`${instance}:${normalizeChatJid(c.remoteJid)}:${c.remoteJid}`}>
                 <button
@@ -3212,6 +3279,7 @@ function ChatPane({
       "evo",
       "messages",
       instance,
+      chat.remoteJid,
       msgQuery.remoteJid,
       msgQuery.remoteJidAlt ?? "",
       chat.lastMessage?.key?.id ?? "",

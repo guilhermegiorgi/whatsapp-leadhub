@@ -17,6 +17,65 @@ export function isGroupJid(jid?: string | null): boolean {
   return typeof jid === "string" && jid.endsWith("@g.us");
 }
 
+/** Merge/dedup key for inbox chat maps — keeps @g.us / @lid / phone distinct. */
+export function normalizeChatMergeKey(jid: string): string {
+  const trimmed = jid.trim();
+  const at = trimmed.indexOf("@");
+  if (at === -1) return `p:${trimmed.replace(/\D/g, "")}`;
+  const user = trimmed.slice(0, at);
+  const domain = trimmed.slice(at + 1).toLowerCase();
+  const digits = user.replace(/\D/g, "");
+  if (domain === "g.us") return `g:${digits}`;
+  if (domain === "lid") return `lid:${digits}`;
+  if (domain === "s.whatsapp.net") return `p:${digits}`;
+  return `${domain}:${digits}`;
+}
+
+function chatJidVariantSet(jid: string, altJid?: string | null): Set<string> {
+  const set = new Set<string>();
+  const add = (j?: string | null) => {
+    if (!j) return;
+    for (const v of expandJidLookupVariants(ensureUserJid(j))) set.add(v);
+  };
+  add(jid);
+  add(altJid);
+  return set;
+}
+
+/** True when a message key targets this chat (not another group/contact). */
+export function messageKeyBelongsToChat(
+  chatRemoteJid: string,
+  chatRemoteJidAlt: string | null | undefined,
+  isGroup: boolean,
+  key: WhatsAppKeyLike | null | undefined,
+): boolean {
+  if (!key) return false;
+
+  const chatSet = chatJidVariantSet(chatRemoteJid, chatRemoteJidAlt);
+
+  const candidates = [
+    key.remoteJid,
+    key.remoteJidAlt,
+    key.senderPn,
+    resolveMessageKeyJid(key),
+  ].filter((j): j is string => typeof j === "string" && j.length > 0);
+
+  if (!isGroup && candidates.some((j) => isGroupJid(j))) return false;
+
+  for (const c of candidates) {
+    const ej = ensureUserJid(c);
+    if (isGroup) {
+      if (isGroupJid(ej) && chatSet.has(ej)) return true;
+      continue;
+    }
+    if (isGroupJid(ej)) continue;
+    for (const v of expandJidLookupVariants(ej)) {
+      if (chatSet.has(v)) return true;
+    }
+  }
+  return false;
+}
+
 export type WhatsAppKeyLike = {
   remoteJid?: string | null;
   remoteJidAlt?: string | null;

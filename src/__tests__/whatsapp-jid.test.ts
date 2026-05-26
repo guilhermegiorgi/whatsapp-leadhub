@@ -4,6 +4,8 @@ import {
   collectMessageQueryJids,
   collectWebhookStorageJids,
   isLidJid,
+  messageKeyBelongsToChat,
+  normalizeChatMergeKey,
   normalizeWebhookMessageUpserts,
   pickCanonicalContactJid,
   resolveChatJid,
@@ -157,5 +159,28 @@ describe("whatsapp-jid", () => {
       senderPn: "556598024419@s.whatsapp.net",
     });
     expect(jids.some((j) => j.includes("98024419"))).toBe(true);
+  });
+
+  test("normalizeChatMergeKey keeps group and phone distinct", () => {
+    expect(normalizeChatMergeKey("120363@g.us")).toBe("g:120363");
+    expect(normalizeChatMergeKey("5565998024419@s.whatsapp.net")).toBe("p:5565998024419");
+    expect(normalizeChatMergeKey("556598024419@s.whatsapp.net")).not.toBe(
+      normalizeChatMergeKey("5565998024419@s.whatsapp.net"),
+    );
+  });
+
+  test("messageKeyBelongsToChat rejects group key on 1:1 chat", () => {
+    expect(
+      messageKeyBelongsToChat("5511999887766@s.whatsapp.net", undefined, false, {
+        remoteJid: "120363@g.us",
+        id: "x",
+      } as any),
+    ).toBe(false);
+    expect(
+      messageKeyBelongsToChat("120363@g.us", undefined, true, {
+        remoteJid: "120363@g.us",
+        id: "x",
+      } as any),
+    ).toBe(true);
   });
 });
